@@ -76,6 +76,7 @@ sudo tools/start_once.sh                    # restart into coreboot, once
 | [docs/findings.md](docs/findings.md) | what this board needs, and every bug with its cause |
 | [docs/porting.md](docs/porting.md) | how to do the same for a similar board |
 | [docs/testing.md](docs/testing.md) | emulator, test starts, score |
+| [docs/goals.md](docs/goals.md) | what others reached on AMD, what is left here |
 
 ## What is not here
 
