@@ -1,0 +1,288 @@
+diff --git a/flashchips/macronix.c b/flashchips/macronix.c
+index 6526035..b1de985 100644
+--- a/flashchips/macronix.c
++++ b/flashchips/macronix.c
+@@ -2137,33 +2137,11 @@
+ 		.probe_timing	= TIMING_ZERO,
+ 		.block_erasers	=
+ 		{
+-			{
++			{	/* test-block build: only the 4 KiB erase with a 4-byte address */
+ 				.eraseblocks = { {4 * 1024, 8192} },
+ 				.block_erase = SPI_BLOCK_ERASE_21,
+-			}, {
+-				.eraseblocks = { {4 * 1024, 8192} },
+-				.block_erase = SPI_BLOCK_ERASE_20,
+-			}, {
+-				.eraseblocks = { {32 * 1024, 1024} },
+-				.block_erase = SPI_BLOCK_ERASE_5C,
+-			}, {
+-				.eraseblocks = { {32 * 1024, 1024} },
+-				.block_erase = SPI_BLOCK_ERASE_52,
+-			}, {
+-				.eraseblocks = { {64 * 1024, 512} },
+-				.block_erase = SPI_BLOCK_ERASE_DC,
+-			}, {
+-				.eraseblocks = { {64 * 1024, 512} },
+-				.block_erase = SPI_BLOCK_ERASE_D8,
+-			}, {
+-				.eraseblocks = { {32 * 1024 * 1024, 1} },
+-				.block_erase = SPI_BLOCK_ERASE_60,
+-			}, {
+-				.eraseblocks = { {32 * 1024 * 1024, 1} },
+-				.block_erase = SPI_BLOCK_ERASE_C7,
+-			}
++			},
+ 		},
+-		/* TODO: security register */
+ 		.printlock	= SPI_PRETTYPRINT_STATUS_REGISTER_BP3_SRWD, /* bit6 is quad enable */
+ 		.unlock		= SPI_DISABLE_BLOCKPROTECT_BP3_SRWD,
+ 		.write		= SPI_CHIP_WRITE256, /* Multi I/O supported */
+diff --git a/flashrom.c b/flashrom.c
+index 3149b63..0f70a81 100644
+--- a/flashrom.c
++++ b/flashrom.c
+@@ -1994,7 +1994,7 @@ int prepare_flash_access(struct flashctx *const flash,
+ 	 * erase, write, and verify.
+ 	 */
+ 	blockprotect_func_t *bp_func = lookup_blockprotect_func_ptr(flash->chip);
+-	if (ret && bp_func)
++	if (0 && ret && bp_func) /* test-block build: never write the status register */
+ 		bp_func(flash);
+ 
+ 	if ((write_it || erase_it) && !flash->flags.force) {
+@@ -2018,7 +2018,7 @@ int prepare_flash_access(struct flashctx *const flash,
+ 	}
+ 
+ 	/* Enable/disable 4-byte addressing mode if flash chip supports it */
+-	if (spi_chip_4ba(flash)) {
++	if (0 && spi_chip_4ba(flash)) { /* test-block build: native 4-byte opcodes only, no mode switch */
+ 		if (spi_master_4ba(flash))
+ 			ret = spi_enter_4ba(flash);
+ 		else
+diff --git a/include/b550_fence.h b/include/b550_fence.h
+new file mode 100644
+index 0000000..bfa79c0
+--- /dev/null
++++ b/include/b550_fence.h
+@@ -0,0 +1,43 @@
++/*
++ * LOCAL TEST BUILD for one board: Gigabyte B550 AORUS ELITE V2, MX25U25643G behind the AMD SPI100 controller.
++ * This binary can read the chip and can erase or program ONE 4 KiB block. Every other SPI opcode, and
++ * every erase or program outside that block, is refused before it reaches the controller.
++ * No status/config register write, no 4-byte mode switch, no extended address register.
++ */
++#ifndef B550_FENCE_H
++#define B550_FENCE_H
++#include <stdint.h>
++
++#define B550_BLOCK_START 0x00c00000u
++#define B550_BLOCK_END   0x00c01000u	/* exclusive */
++
++/* cmd = opcode, a = the bytes after the opcode, n = their count. 0 = allowed, else the reason. */
++static inline int b550_fence(uint8_t cmd, const uint8_t *a, unsigned int n)
++{
++	uint32_t addr, len;
++
++	switch (cmd) {
++	case 0x9f: case 0x5a: case 0x05: case 0x15: case 0x2b: case 0x13:
++		return 0;	/* RDID, SFDP, RDSR, RDCR, RDSCUR, READ with 4-byte address */
++	case 0x06: case 0x04:
++		return n == 0 ? 0 : 2;	/* WREN, WRDI */
++	case 0x21:	/* 4 KiB sector erase, 4-byte address */
++		if (n != 4)
++			return 2;
++		addr = (uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3];
++		return addr == B550_BLOCK_START ? 0 : 3;
++	case 0x12:	/* page program, 4-byte address */
++		if (n < 5 || n > 4 + 256)
++			return 2;
++		addr = (uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3];
++		len = n - 4;
++		if (addr < B550_BLOCK_START || addr >= B550_BLOCK_END || len > B550_BLOCK_END - addr)
++			return 3;
++		if ((addr & 0xff) + len > 0x100)
++			return 4;	/* would wrap around inside the page */
++		return 0;
++	default:
++		return 1;
++	}
++}
++#endif
+diff --git a/programmers/dummyflasher.c b/programmers/dummyflasher.c
+index b9f8032..5c1f7c4 100644
+--- a/programmers/dummyflasher.c
++++ b/programmers/dummyflasher.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <assert.h>
++#include "b550_fence.h"
+ #include "platform/string.h"
+ #include <stdbool.h>
+ #include <stdlib.h>
+@@ -32,6 +33,7 @@ enum emu_chip {
+ 	EMULATE_WINBOND_W25Q128FV,
+ 	EMULATE_SPANSION_S25FL128L,
+ 	EMULATE_VARIABLE_SIZE,
++	EMULATE_MACRONIX_MX25U25643G,	/* test-block build */
+ };
+ 
+ struct emu_data {
+@@ -509,6 +511,14 @@ static int emulate_spi_chip_response(unsigned int writecnt,
+ 			if (readcnt > 2)
+ 				readarr[2] = 0x17;
+ 			break;
++		case EMULATE_MACRONIX_MX25U25643G:
++			if (readcnt > 0)
++				readarr[0] = 0xc2;
++			if (readcnt > 1)
++				readarr[1] = 0x25;
++			if (readcnt > 2)
++				readarr[2] = 0x39;
++			break;
+ 		case EMULATE_WINBOND_W25Q128FV:
+ 			if (readcnt > 0)
+ 				readarr[0] = 0xef;
+@@ -546,8 +556,10 @@ static int emulate_spi_chip_response(unsigned int writecnt,
+ 		if (data->emu_status_len >= 2)
+ 			memset(readarr, data->emu_status[1], readcnt);
+ 		break;
+-	case JEDEC_RDSR3:
+-		if (data->emu_status_len >= 3)
++	case JEDEC_RDSR3: /* 0x15: the configuration register (RDCR) on Macronix */
++		if (data->emu_chip == EMULATE_MACRONIX_MX25U25643G)
++			memset(readarr, 0x00, readcnt);
++		else if (data->emu_status_len >= 3)
+ 			memset(readarr, data->emu_status[2], readcnt);
+ 		break;
+ 	/* FIXME: this should be chip-specific. */
+@@ -555,6 +567,30 @@ static int emulate_spi_chip_response(unsigned int writecnt,
+ 	case JEDEC_WREN:
+ 		data->emu_status[0] |= SPI_SR_WEL;
+ 		break;
++	case 0x2b: /* RDSCUR */
++		if (data->emu_chip == EMULATE_MACRONIX_MX25U25643G)
++			memset(readarr, 0x00, readcnt);
++		break;
++	case 0x21: /* 4 KiB sector erase with a 4-byte address */
++		if (data->emu_chip != EMULATE_MACRONIX_MX25U25643G)
++			break;
++		if (writecnt != 5 || readcnt != 0) {
++			msg_perr("SECTOR ERASE 0x21 size invalid!\n");
++			return 1;
++		}
++		if (!(data->emu_status[0] & SPI_SR_WEL)) {
++			msg_perr("SECTOR ERASE 0x21 attempted, but WEL is 0!\n");
++			return 1;
++		}
++		offs = (uint32_t)writearr[1] << 24 | writearr[2] << 16 | writearr[3] << 8 | writearr[4];
++		offs %= data->emu_chip_size;
++		offs &= ~(4096 - 1);
++		if (erase_flash_data(data, offs, 4096)) {
++			msg_perr("Failed to erase flash!\n");
++			return 1;
++		}
++		data->emu_status[0] &= ~SPI_SR_WEL;
++		break;
+ 	case JEDEC_WRSR:
+ 		if (!(data->emu_status[0] & SPI_SR_WEL)) {
+ 			msg_perr("WRSR attempted, but WEL is 0!\n");
+@@ -871,9 +907,19 @@ static int dummy_spi_send_command(const struct flashctx *flash, unsigned int wri
+ 	for (i = 0; i < writecnt; i++)
+ 		msg_pspew(" 0x%02x", writearr[i]);
+ 
++	/* LOCAL TEST-BLOCK BUILD: the same fence as on the real controller, see b550_fence.h */
++	{
++		int why = b550_fence(writearr[0], writearr + 1, writecnt - 1);
++		if (why) {
++			msg_perr("TEST-BLOCK BUILD: refused SPI opcode 0x%02x (reason %d)\n", writearr[0], why);
++			return SPI_INVALID_OPCODE;
++		}
++	}
++
+ 	/* Response for unknown commands and missing chip is 0xff. */
+ 	memset(readarr, 0xff, readcnt);
+ 	switch (emu_data->emu_chip) {
++	case EMULATE_MACRONIX_MX25U25643G:
+ 	case EMULATE_ST_M25P10_RES:
+ 	case EMULATE_SST_SST25VF040_REMS:
+ 	case EMULATE_SST_SST25VF032B:
+@@ -1264,6 +1310,14 @@ static int init_data(const struct programmer_cfg *cfg,
+ 		msg_pdbg("Emulating Macronix MX25L6436 SPI flash chip (RDID, "
+ 			 "SFDP)\n");
+ 	}
++	if (!strcmp(tmp, "MX25U25643G")) { /* test-block build: 32 MiB, 4-byte opcodes only */
++		data->emu_chip = EMULATE_MACRONIX_MX25U25643G;
++		data->emu_chip_size = 32 * 1024 * 1024;
++		data->emu_max_byteprogram_size = 256;
++		data->emu_max_aai_size = 0;
++		data->emu_status_len = 1;
++		msg_pdbg("Emulating Macronix MX25U25643G SPI flash chip (RDID, 4BA read/program, 0x21 erase)\n");
++	}
+ 	if (!strcmp(tmp, "W25Q128FV")) {
+ 		data->emu_chip = EMULATE_WINBOND_W25Q128FV;
+ 		data->emu_wrsr_ext2 = true;
+diff --git a/sb600spi.c b/sb600spi.c
+index b0ce7c8..b7e3f42 100644
+--- a/sb600spi.c
++++ b/sb600spi.c
+@@ -14,6 +14,7 @@
+ #include <stdlib.h>
+ #include "programmer.h"
+ #include "hwaccess_physmap.h"
++#include "b550_fence.h"
+ #include "spi.h"
+ #include "pcidev.h"
+ #include "log.h"
+@@ -171,7 +172,8 @@ static int compare_internal_fifo_pointer(uint8_t want, uint8_t *sb600_spibar)
+ /* Check the number of bytes to be transmitted and extract opcode. */
+ static int check_readwritecnt(const struct flashctx *flash, unsigned int writecnt, unsigned int readcnt)
+ {
+-	unsigned int maxwritecnt = flash->mst->spi.max_data_write + 3;
++	/* test-block build: 4 address bytes; 4 + 64 = 68 of the 71 FIFO bytes */
++	unsigned int maxwritecnt = flash->mst->spi.max_data_write + 4;
+ 	if (writecnt > maxwritecnt) {
+ 		msg_pinfo("%s: SPI controller can not send %d bytes, it is limited to %d bytes\n",
+ 			  __func__, writecnt, maxwritecnt);
+@@ -304,6 +306,14 @@ static int spi100_spi_send_command(const struct flashctx *flash, unsigned int wr
+ 	/* First byte is cmd which can not be sent through the buffer. */
+ 	unsigned char cmd = *writearr++;
+ 	writecnt--;
++	/* LOCAL TEST-BLOCK BUILD: see b550_fence.h */
++	{
++		int why = b550_fence(cmd, writearr, writecnt);
++		if (why) {
++			msg_perr("TEST-BLOCK BUILD: refused SPI opcode 0x%02x (reason %d)\n", cmd, why);
++			return SPI_INVALID_OPCODE;
++		}
++	}
+ 	msg_pspew("%s, cmd=0x%02x, writecnt=%d, readcnt=%d\n", __func__, cmd, writecnt, readcnt);
+ 	mmio_writeb(cmd, sb600_spibar + SPI100_CMD_CODE_REG);
+ 
+@@ -563,7 +573,7 @@ static int handle_imc(const struct programmer_cfg *cfg, struct pci_dev *dev, enu
+ 	return amd_imc_shutdown(dev);
+ }
+ 
+-static int promontory_read_memmapped(struct flashctx *flash, uint8_t *buf,
++__attribute__((unused)) static int promontory_read_memmapped(struct flashctx *flash, uint8_t *buf,
+ 		unsigned int start, unsigned int len)
+ {
+ 	struct sb600spi_data * data = (struct sb600spi_data *)flash->mst->spi.data;
+@@ -614,12 +624,11 @@ static const struct spi_master spi_master_yangtze = {
+ };
+ 
+ static const struct spi_master spi_master_promontory = {
+-	.max_data_read	= FIFO_SIZE_YANGTZE - 3,
+-	.max_data_write	= FIFO_SIZE_YANGTZE - 3,
++	.features	= SPI_MASTER_4BA,
++	.max_data_read	= 64,
++	.max_data_write	= 64,
+ 	.command	= spi100_spi_send_command,
+-	.map_flash_region	= physmap,
+-	.unmap_flash_region	= physunmap,
+-	.read		= promontory_read_memmapped,
++	.read		= default_spi_read,
+ 	.write_256	= default_spi_write_256,
+ 	.shutdown	= sb600spi_shutdown,
+ };

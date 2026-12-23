@@ -1,0 +1,16 @@
+# Optional, only for "b550_boot.py always": tells the boot switch that this start with coreboot went well,
+# so it does not fall back to the stock BIOS after three starts. Install once "always" is in use:
+#   cp tools/b550_boot.py /usr/local/sbin/ ; cp tools/b550-boot-confirm.service /etc/systemd/system/
+#   systemctl enable b550-boot-confirm.service
+[Unit]
+Description=Confirm a good start with coreboot to the BIOS boot switch
+ConditionPathExists=/dev/port
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/grep -qi coreboot /sys/class/dmi/id/bios_vendor
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/b550_boot.py confirm
+
+[Install]
+WantedBy=multi-user.target

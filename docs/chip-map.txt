@@ -1,0 +1,114 @@
+
+What it is
+     9815.8 KiB  29.96%  Empty
+     8015.5 KiB  24.46%  Late BIOS stage (drivers, setup screen)
+     2800.6 KiB   8.55%  AGESA bootloader stage 0
+     1420.9 KiB   4.34%  Early BIOS stage
+     1244.5 KiB   3.80%  SMU firmware
+      999.4 KiB   3.05%  AGESA bootloader stage 0 (1:0)
+      740.6 KiB   2.26%  SMU firmware (1:0)
+      609.2 KiB   1.86%  PSP trustlets
+      595.8 KiB   1.82%  PSP secured OS
+      471.5 KiB   1.44%  Driver entries
+      320.0 KiB   0.98%  APOB non-volatile
+      318.1 KiB   0.97%  SMU firmware 2
+      309.8 KiB   0.95%  PSP initial bootloader
+      284.3 KiB   0.87%  PSP recovery bootloader
+      281.3 KiB   0.86%  SMU firmware (2:0)
+      256.0 KiB   0.78%  AMI ROM hole (reserved for vendor data)
+      256.0 KiB   0.78%  PSP NVRAM
+      256.0 KiB   0.78%  Replay-protected NVRAM
+      225.9 KiB   0.69%  BIOS settings (NVRAM)
+      214.8 KiB   0.66%  AGESA bootloader stage 5
+      209.2 KiB   0.64%  AGESA bootloader stage 1
+      207.4 KiB   0.63%  Chipset (Promontory) firmware
+      189.2 KiB   0.58%  AGESA bootloader stage 4
+      186.2 KiB   0.57%  AGESA bootloader stage 3
+      184.5 KiB   0.56%  PMU firmware (0:4)
+      182.3 KiB   0.56%  UEFI tables and board data
+      171.9 KiB   0.52%  PMU firmware (0:1)
+      168.1 KiB   0.51%  AGESA bootloader stage 6
+      154.2 KiB   0.47%  AGESA bootloader stage 2
+      128.0 KiB   0.39%  APCB backup
+      115.1 KiB   0.35%  MP5 firmware (1:0)
+      109.3 KiB   0.33%  AGESA bootloader stage 7
+      104.2 KiB   0.32%  MP5 firmware
+       93.1 KiB   0.28%  Video BIOS bootloader
+       74.0 KiB   0.23%  Register access policy
+       73.8 KiB   0.23%  PMU firmware (1:4)
+       72.9 KiB   0.22%  PMU firmware (1:1)
+       68.6 KiB   0.21%  CPU microcode
+       65.0 KiB   0.20%  SMU firmware 2 (1:0)
+       54.7 KiB   0.17%  SMU firmware 2 (2:0)
+       52.0 KiB   0.16%  AMD Platform Configuration Block
+       48.5 KiB   0.15%  DRTM trusted application
+       45.7 KiB   0.14%  Embedded RAM display MCU
+       42.5 KiB   0.13%  Register access policy (80:0)
+       38.3 KiB   0.12%  PSP debug unlock
+       37.8 KiB   0.12%  PCIe link (DXIO PHY) firmware, unlisted part
+       36.8 KiB   0.11%  S0i3 driver
+       36.0 KiB   0.11%  Token unlock
+       33.6 KiB   0.10%  Register access policy (1:0)
+       32.4 KiB   0.10%  Bootloader key database
+       32.0 KiB   0.10%  AMD Platform Configuration Block (0:1)
+       32.0 KiB   0.10%  APCB backup (0:1)
+       32.0 KiB   0.10%  APCB backup (1:0)
+       30.8 KiB   0.09%  TOS security policy
+       25.5 KiB   0.08%  TOS security policy (80:0)
+       18.0 KiB   0.06%  USB PHY firmware
+       14.9 KiB   0.05%  MP2 firmware (1:0)
+       12.8 KiB   0.04%  Register access policy (2:0)
+       11.8 KiB   0.04%  TOS key database
+        9.0 KiB   0.03%  MP2 firmware (2:0)
+        8.8 KiB   0.03%  PMU data (0:1)
+        8.7 KiB   0.03%  MP2 firmware
+        8.5 KiB   0.03%  PMU data (0:4)
+        8.5 KiB   0.03%  DXIO firmware
+        7.7 KiB   0.02%  AMD tables
+        7.0 KiB   0.02%  AMD public key
+        5.6 KiB   0.02%  SPI ROM configuration
+        5.3 KiB   0.02%  AMD secure debug key
+        4.8 KiB   0.01%  OEM ABL public key
+        4.0 KiB   0.01%  Core MCE data
+        4.0 KiB   0.01%  AMD Platform Configuration Block (1:0)
+        3.9 KiB   0.01%  PMU data (1:1)
+        3.8 KiB   0.01%  PMU data (1:4)
+        3.2 KiB   0.01%  HW IP configuration
+        3.1 KiB   0.01%  DXIO PHY SRAM firmware public key
+        3.1 KiB   0.01%  PMU public key
+        2.6 KiB   0.01%  APCB backup (0:8)
+        1.3 KiB   0.00%  MP2 configuration
+        1.3 KiB   0.00%  UEFI volume and file headers
+        1.1 KiB   0.00%  ISR display MCU
+        0.8 KiB   0.00%  PSP trustlet key
+        0.5 KiB   0.00%  APCB backup (1:8)
+        0.2 KiB   0.00%  Wrapped iKEK
+        0.0 KiB   0.00%  Leftover setting record behind the settings area
+
+Can it be read?
+    18002.0 KiB  54.94%  packed, unpacked and read
+     9786.9 KiB  29.87%  empty (FF)
+     3905.4 KiB  11.92%  plain, readable
+      584.0 KiB   1.78%  empty (reserved)
+      460.7 KiB   1.41%  encrypted by AMD
+       28.9 KiB   0.09%  empty (00)
+
+Can it be read? Only the parts this CPU can use (upper half, shared or its own)
+     7920.5 KiB  packed, unpacked and read
+     2581.6 KiB  empty (FF)
+     1487.8 KiB  plain, readable
+      264.0 KiB  empty (reserved)
+       34.2 KiB  encrypted by AMD
+       20.6 KiB  empty (00)
+
+Which CPU it is for
+    11770.2 KiB  35.92%  all / shared
+     8412.9 KiB  25.67%  Zen 2/Zen 3 desktop (THIS CPU)
+     4594.2 KiB  14.02%  older CPUs (lower half of the chip)
+     2130.8 KiB   6.50%  Picasso, Raven Ridge
+     2006.6 KiB   6.12%  Renoir
+     1940.7 KiB   5.92%  Cezanne
+     1684.1 KiB   5.14%  Zen 1/Zen+ desktop
+      228.6 KiB   0.70%  Raven Ridge
+
+800 areas, 0 unexplained bytes

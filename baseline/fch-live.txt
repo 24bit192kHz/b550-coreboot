@@ -1,0 +1,13 @@
+# FCH registers of the live board under Gigabyte F20c, read once on 2026-12-20 (ACPI MMIO, 32-bit words).
+# Saved so the read never has to be repeated. PM = 0xfed80300 + offset, MISC = 0xfed80e00 + offset.
+fed80300 e3070bf7
+fed80304 00010402
+fed80308 021c0514
+fed80374 19060517
+fed803c0 00000800
+fed803e8 01000004
+fed803ec 7f0b1615
+fed803f0 0000739c
+fed80e00 1186ffff
+fed80e04 000100f0
+fed80e40 01004044

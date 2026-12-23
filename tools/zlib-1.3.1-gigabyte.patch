@@ -1,0 +1,30 @@
+--- a/deflate.h
++++ b/deflate.h
+@@ -318,7 +318,7 @@
+  * used.
+  */
+ 
+-#ifndef ZLIB_DEBUG
++#if 0
+ /* Inline versions of _tr_tally for speed: */
+ 
+ #if defined(GEN_TREES_H) || !defined(STDC)
+--- a/trees.c
++++ b/trees.c
+@@ -1113,5 +1113,16 @@
+         s->dyn_ltree[_length_code[lc] + LITERALS + 1].Freq++;
+         s->dyn_dtree[d_code(dist)].Freq++;
+     }
++    {
++        /* Gigabyte's packer: end a block early where that pays off (TRUNCATE_BLOCK of older zlib) */
++        ulg n = s->sym_next / 3;
++        if (n && (n & 0x1fff) == 0 && s->level > 2) {
++            ulg o = n * 8L, in = (ulg)((long)s->strstart - s->block_start);
++            int c;
++            for (c = 0; c < D_CODES; c++) o += (ulg)s->dyn_dtree[c].Freq * (5L + extra_dbits[c]);
++            o >>= 3;
++            if (s->matches < n / 2 && o < in / 2) return 1;
++        }
++    }
+     return (s->sym_next == s->sym_end);
+ }

@@ -1,0 +1,67 @@
+diff --git a/flashrom.c b/flashrom.c
+index 3149b63..11e200b 100644
+--- a/flashrom.c
++++ b/flashrom.c
+@@ -1994,7 +1994,7 @@ int prepare_flash_access(struct flashctx *const flash,
+ 	 * erase, write, and verify.
+ 	 */
+ 	blockprotect_func_t *bp_func = lookup_blockprotect_func_ptr(flash->chip);
+-	if (ret && bp_func)
++	if (0 && ret && bp_func) /* read-only build */
+ 		bp_func(flash);
+ 
+ 	if ((write_it || erase_it) && !flash->flags.force) {
+@@ -2018,7 +2018,7 @@ int prepare_flash_access(struct flashctx *const flash,
+ 	}
+ 
+ 	/* Enable/disable 4-byte addressing mode if flash chip supports it */
+-	if (spi_chip_4ba(flash)) {
++	if (0 && spi_chip_4ba(flash)) { /* read-only build: use 0x13 only */
+ 		if (spi_master_4ba(flash))
+ 			ret = spi_enter_4ba(flash);
+ 		else
+diff --git a/sb600spi.c b/sb600spi.c
+index b0ce7c8..67011fc 100644
+--- a/sb600spi.c
++++ b/sb600spi.c
+@@ -304,6 +304,14 @@ static int spi100_spi_send_command(const struct flashctx *flash, unsigned int wr
+ 	/* First byte is cmd which can not be sent through the buffer. */
+ 	unsigned char cmd = *writearr++;
+ 	writecnt--;
++	/* LOCAL READ-ONLY BUILD: JEDEC ID, SFDP, status/config/security reg reads, 4BA read. */
++	switch (cmd) {
++	case 0x9f: case 0x5a: case 0x05: case 0x15: case 0x2b: case 0x13:
++		break;
++	default:
++		msg_perr("READ-ONLY BUILD: refused SPI opcode 0x%02x\n", cmd);
++		return SPI_INVALID_OPCODE;
++	}
+ 	msg_pspew("%s, cmd=0x%02x, writecnt=%d, readcnt=%d\n", __func__, cmd, writecnt, readcnt);
+ 	mmio_writeb(cmd, sb600_spibar + SPI100_CMD_CODE_REG);
+ 
+@@ -563,7 +571,7 @@ static int handle_imc(const struct programmer_cfg *cfg, struct pci_dev *dev, enu
+ 	return amd_imc_shutdown(dev);
+ }
+ 
+-static int promontory_read_memmapped(struct flashctx *flash, uint8_t *buf,
++__attribute__((unused)) static int promontory_read_memmapped(struct flashctx *flash, uint8_t *buf,
+ 		unsigned int start, unsigned int len)
+ {
+ 	struct sb600spi_data * data = (struct sb600spi_data *)flash->mst->spi.data;
+@@ -614,12 +622,11 @@ static const struct spi_master spi_master_yangtze = {
+ };
+ 
+ static const struct spi_master spi_master_promontory = {
+-	.max_data_read	= FIFO_SIZE_YANGTZE - 3,
+-	.max_data_write	= FIFO_SIZE_YANGTZE - 3,
++	.features	= SPI_MASTER_4BA,
++	.max_data_read	= 64,
++	.max_data_write	= 4,
+ 	.command	= spi100_spi_send_command,
+-	.map_flash_region	= physmap,
+-	.unmap_flash_region	= physunmap,
+-	.read		= promontory_read_memmapped,
++	.read		= default_spi_read,
+ 	.write_256	= default_spi_write_256,
+ 	.shutdown	= sb600spi_shutdown,
+ };

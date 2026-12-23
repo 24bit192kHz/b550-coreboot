@@ -1,0 +1,21 @@
+# never publish: board IDs, vendor code
+/dumps/
+/official/
+/out/
+/re/
+/baseline/*
+!/baseline/smn-live.txt
+!/baseline/gpio.txt
+!/baseline/fch-live.txt
+*.rom
+*.F20*
+
+/src/
+/build/
+/tools/bin/
+/tools/venv/
+__pycache__/
+*.so
+*.o
+*.elf
+*.bin

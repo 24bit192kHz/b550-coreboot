@@ -1,0 +1,4408 @@
+diff --git a/src/arch/x86/exception.c b/src/arch/x86/exception.c
+index e21cfa6d..4613ddb7 100644
+--- a/src/arch/x86/exception.c
++++ b/src/arch/x86/exception.c
+@@ -495,6 +495,22 @@ void x86_exception(struct eregs *info)
+ 			return;
+ 	}
+ 
++#if ENV_RAMSTAGE && CONFIG(SOC_AMD_COMMON_BLOCK_UCODE)
++	/* A refused microcode patch is not fatal, amd_apply_microcode_patch() reports it. */
++	extern const char ucode_wrmsr[], ucode_wrmsr_refused[];
++#if ENV_X86_64
++	if (info->vector == 13 && info->rip == (uintptr_t)ucode_wrmsr) {
++		info->rip = (uintptr_t)ucode_wrmsr_refused;
++		return;
++	}
++#else
++	if (info->vector == 13 && info->eip == (uintptr_t)ucode_wrmsr) {
++		info->eip = (uintptr_t)ucode_wrmsr_refused;
++		return;
++	}
++#endif
++#endif
++
+ #if ENV_RAMSTAGE
+ 	logical_processor = cpu_index();
+ #endif
+diff --git a/src/device/oprom/realmode/x86.c b/src/device/oprom/realmode/x86.c
+index daea1e73..3affb7b5 100644
+--- a/src/device/oprom/realmode/x86.c
++++ b/src/device/oprom/realmode/x86.c
+@@ -416,6 +416,13 @@ void vbe_textmode_console(void)
+ void run_bios(struct device *dev, unsigned long addr)
+ {
+ 	u32 num_dev = (dev->upstream->secondary << 8) | dev->path.pci.devfn;
++	u16 cpu_segment;
++
++	/*
++	 * The way back from real mode loads the flat data segment into %gs, but cpu_info()
++	 * finds the data of this CPU through it. Without the old value it reads address 0.
++	 */
++	asm volatile ("mov %%gs, %0" : "=rm" (cpu_segment));
+ 
+ 	/* Setting up required hardware.
+ 	 * Removing this will cause random illegal instruction exceptions
+@@ -441,6 +448,7 @@ void run_bios(struct device *dev, unsigned long addr)
+ 	/* TODO ES:DI Pointer to System BIOS PnP Installation Check Structure */
+ 	/* Option ROM entry point is at OPROM start + 3 */
+ 	realmode_call(addr + 0x0003, num_dev, 0xffff, 0x0000, 0xffff, 0x0, 0x0);
++	asm volatile ("mov %0, %%gs" : : "rm" (cpu_segment));
+ 	printk(BIOS_DEBUG, "... Option ROM returned.\n");
+ 
+ #if CONFIG(FRAMEBUFFER_SET_VESA_MODE)
+diff --git a/src/device/pci_device.c b/src/device/pci_device.c
+index b75e1537..8a4a00a3 100644
+--- a/src/device/pci_device.c
++++ b/src/device/pci_device.c
+@@ -372,14 +372,15 @@ static uint64_t get_rebar_sizes_mask(const struct device *dev,
+ static void pci_store_rebar_size(const struct device *dev,
+ 				 const struct resource *resource)
+ {
+-	const unsigned int num_bits = __fls64(resource->size);
++	/* The field counts powers of two from 1 MiB. */
++	const unsigned int size = __fls64(resource->size) - 20;
+ 	const uint32_t offset = get_rebar_offset(dev, resource->index);
+ 	if (!offset)
+ 		return;
+ 
+ 	pci_update_config32(dev, offset + PCI_REBAR_CTRL_OFFSET,
+-			    ~PCI_REBAR_CTRL_SIZE_MASK,
+-			    num_bits << PCI_REBAR_CTRL_SIZE_SHIFT);
++			    ~PCI_REBAR_CTRL_BAR_SIZE_MASK,
++			    size << PCI_REBAR_CTRL_BAR_SIZE_SHIFT);
+ }
+ 
+ static void configure_adjustable_base(const struct device *dev,
+diff --git a/src/device/resource_allocator_v4.c b/src/device/resource_allocator_v4.c
+index 44782d87..052cb0be 100644
+--- a/src/device/resource_allocator_v4.c
++++ b/src/device/resource_allocator_v4.c
+@@ -235,6 +235,57 @@ static void compute_bridge_resources(const struct device *bridge, unsigned long
+ 	}
+ }
+ 
++static bool has_prefmem_above_4g(const struct bus *bus)
++{
++	const unsigned long mask = IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_ABOVE_4G;
++	const struct device *child;
++	const struct resource *res;
++
++	if (!bus)
++		return false;
++
++	for (child = bus->children; child; child = child->sibling) {
++		for (res = child->resource_list; res; res = res->next) {
++			if (!(res->flags & IORESOURCE_BRIDGE) && (res->flags & mask) == mask)
++				return true;
++		}
++		if (has_prefmem_above_4g(child->downstream))
++			return true;
++	}
++	return false;
++}
++
++/*
++ * A bridge has a single prefetchable window. When a resource that needs to be above 4G,
++ * such as a resizable BAR, shares that window with one that is kept below 4G by default,
++ * the window can't satisfy both and neither gets an address. 64-bit BARs can simply follow
++ * the large one. BARs that are limited to 32 bits move to the non-prefetchable window,
++ * where prefetchable resources are always allowed.
++ */
++static void unify_prefmem_above_4g(const struct bus *bus)
++{
++	const unsigned long mask = IORESOURCE_MEM | IORESOURCE_PREFETCH;
++	struct device *child;
++	struct resource *res;
++
++	if (!bus)
++		return;
++
++	for (child = bus->children; child; child = child->sibling) {
++		for (res = child->resource_list; res; res = res->next) {
++			if (res->flags & (IORESOURCE_BRIDGE | IORESOURCE_FIXED))
++				continue;
++			if ((res->flags & mask) != mask)
++				continue;
++			if (res->flags & IORESOURCE_PCI64)
++				res->flags |= IORESOURCE_ABOVE_4G;
++			else
++				res->flags &= ~IORESOURCE_PREFETCH;
++		}
++		unify_prefmem_above_4g(child->downstream);
++	}
++}
++
+ /*
+  * During pass 1, the resource allocator walks down the entire sub-tree
+  * of a domain. It gathers resource requirements for every downstream
+@@ -263,6 +314,10 @@ static void compute_domain_resources(const struct device *domain)
+ 		if (!dev_has_children(child))
+ 			continue;
+ 
++		if (CONFIG(PCIEXP_SUPPORT_RESIZABLE_BARS) &&
++		    has_prefmem_above_4g(child->downstream))
++			unify_prefmem_above_4g(child->downstream);
++
+ 		compute_bridge_resources(child, IORESOURCE_IO, print_depth);
+ 		compute_bridge_resources(child, IORESOURCE_MEM, print_depth);
+ 		compute_bridge_resources(child, IORESOURCE_MEM | IORESOURCE_PREFETCH,
+diff --git a/src/include/device/pci_def.h b/src/include/device/pci_def.h
+index 953d49bf..c35acf87 100644
+--- a/src/include/device/pci_def.h
++++ b/src/include/device/pci_def.h
+@@ -575,8 +575,9 @@
+ #define  PCI_REBAR_CTRL_NBARS_MASK	 0xe0
+ #define  PCI_REBAR_CTRL_NBARS_SHIFT	 5
+ #define  PCI_REBAR_CTRL_IDX_MASK	 0x07
+-#define  PCI_REBAR_CTRL_SIZE_MASK	 0xffff0000
+-#define  PCI_REBAR_CTRL_SIZE_SHIFT	 16
++#define  PCI_REBAR_CTRL_BAR_SIZE_MASK	 0x3f00	/* 0 = 1 MiB, 1 = 2 MiB, ... */
++#define  PCI_REBAR_CTRL_BAR_SIZE_SHIFT	 8
++#define  PCI_REBAR_CTRL_SIZE_MASK	 0xffff0000	/* supported sizes from 256 TiB */
+ 
+ /* Root Complex Event Collector Endpoint Association */
+ #define PCI_RCECEA_BITMAP 4
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+index 91658f20..3da588b4 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+@@ -9,6 +9,9 @@ config BOARD_SPECIFIC_OPTIONS
+ 	select NO_UART_ON_SUPERIO
+ 	select SOC_AMD_VERMEER
+ 	select SPI_FLASH_MACRONIX
++	select VERMEER_SMU_WINDOW
++	select ACPI_S1_NOT_SUPPORTED
++	select VERMEER_BOARD_LINK_HOOKS
+ 
+ config MAINBOARD_DIR
+ 	default "gigabyte/b550_aorus_elite_v2"
+@@ -16,9 +19,81 @@ config MAINBOARD_DIR
+ config MAINBOARD_PART_NUMBER
+ 	default "B550 AORUS ELITE V2"
+ 
++# As in the stock firmware: Linux drivers for this board look for this name
++config MAINBOARD_SMBIOS_MANUFACTURER
++	default "Gigabyte Technology Co., Ltd."
++
++config SYSTEM_SMBIOS_MANUFACTURER
++	default "Gigabyte Technology Co., Ltd."
++
++config B550_DUAL
++	bool "Live next to the stock BIOS and be started by it"
++	default n
++	select VERMEER_CHAINLOADED
++	help
++	  Build only what goes into the free 960 KiB at the end of the flash. The
++	  stock BIOS stays bootable; a small switch in its reset path starts this
++	  coreboot when Linux has asked for it through CMOS. See hook/ in the
++	  project this port comes from.
++
++config B550_CPU_TUNING
++	bool "Power limits and Curve Optimizer offsets of the author's 5950X"
++	default n
++	depends on B550_DUAL
++	help
++	  Sets PPT 720 W, TDC 420 A, EDC 215 A, offset -15 on core 0 and -25 on the others.
++	  Found by long tests on one CPU. Another 5950X may crash with these offsets.
++	  Without this option the CPU keeps its own limits and no offsets.
++
++config B550_FAST
++	bool "Use every speed feature that the stock firmware uses"
++	default n
++	depends on B550_DUAL
++	select VERMEER_HIGH_WINDOW_AFTER_DRAM
++	select VERMEER_PCIE_VENDOR_TUNING
++	help
++	  PCIe Gen4 for the graphics card and the M.2 slot of the CPU, Gen3 for the
++	  chipset, resizable BARs, and the tuning of the I/O die and the USB
++	  ports. Values and order come from the F20c firmware. Without this
++	  option the links stay at Gen1, which leaves less to go wrong on a
++	  first start.
++
++if B550_FAST
++
++config VERMEER_PCIE_STOCK_STRAPS
++	default y
++
++config VERMEER_PCIE_STOCK_DESCRIPTOR
++	default y
++
++config VERMEER_PCIE_SMU_SPEED_EXPERIMENT
++	default y
++
++config PCIEXP_SUPPORT_RESIZABLE_BARS
++	default y
++
++config PCIEXP_DEFAULT_MAX_RESIZABLE_BAR_BITS
++	default 36
++
++endif
++
++# Used by the fast image, and by the careful one when groups.c says so
++config VERMEER_PCIE_SMU_TARGET_SPEED
++	default 3
++
+ config FMDFILE
++	default "src/mainboard/gigabyte/b550_aorus_elite_v2/board-dual.fmd" if B550_DUAL
+ 	default "src/mainboard/gigabyte/b550_aorus_elite_v2/board.fmd"
+ 
++# The stock image ends here in DRAM (BIOS directory entry 0x62: 0x9c3ffe0 + 0x3c0020).
++config VERMEER_RESET_IMAGE_END
++	default 0xa000000 if B550_DUAL
++
++# Free space of the lower flash bank, which this CPU never uses. 1 MiB below the block at
++# 0xc00000 that the write test used.
++config VERMEER_FLASH_LOG_FIXED_BASE
++	default 0xa10000 if B550_DUAL
++
+ config DEVICETREE
+ 	default "devicetree.cb"
+ 
+@@ -44,9 +119,15 @@ config VERMEER_NBIO_IOAPIC
+ config VERMEER_CPU_EXTRAS
+ 	default y
+ 
++config VERMEER_CPPC_PCC
++	default y
++
+ config VERMEER_CPU_BRAND
+ 	default y
+ 
++config VERMEER_SMBIOS_DIMMS
++	default y
++
+ # The stock 1.J5 trace values and the 16 MiB flash offsets do not fit this board.
+ config SMMSTORE
+ 	default n
+@@ -60,6 +141,7 @@ config VERMEER_FLASH_LOG
+ 	default y if CONSOLE_SPI_FLASH
+ 
+ config CONSOLE_SPI_FLASH_BUFFER_SIZE
++	default 0x80000 if CONSOLE_SPI_FLASH && B550_DUAL
+ 	default 0x7f000 if CONSOLE_SPI_FLASH
+ 
+ # F20c leaves PM 0x77 at 0x19 and PM 0xed at 0x16 on this board.
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk b/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk
+index 2d0f59cc..153f5699 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk
+@@ -5,9 +5,23 @@ CPPFLAGS_bootblock += -I$(src)/mainboard/$(MAINBOARDDIR)/include -DAMD_NONCAR_MA
+ all-y += crumbs.c
+ 
+ bootblock-y += bootblock.c
++bootblock-y += hang_guard.c
++bootblock-y += start_watch.c
+ ramstage-y += dxio.c
++ramstage-$(CONFIG_B550_FAST) += fast.c
++ramstage-y += fan.c
++ramstage-y += groups.c
++ramstage-y += io.c
++ramstage-y += io_die.c
+ ramstage-y += mainboard.c
++ramstage-$(CONFIG_B550_DUAL) += payload.c
++ramstage-y += power.c
+ ramstage-y += promontory.c
++ramstage-y += ram.c
++ramstage-y += smu.c
++ramstage-y += vrm.c
++
++smm-y += smihandler.c
+ 
+ # No boot disk: stop instead of rebooting every 60 s, which would fill the flash log
+ ifeq ($(CONFIG_PAYLOAD_SEABIOS),y)
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/acpi/gsa1.asl b/src/mainboard/gigabyte/b550_aorus_elite_v2/acpi/gsa1.asl
+new file mode 100644
+index 00000000..a1f98e69
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/acpi/gsa1.asl
+@@ -0,0 +1,121 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * SMBus transfers through ACPI under the names that the stock firmware uses. Sensor programs for
++ * this board read the memory temperatures and the CPU voltage controller with them. The first
++ * argument is the bus: 2 is the FCH's host controller at 0xb00, stock's bus 3 is not offered.
++ * Addresses are 8 bit ones. Claiming the ports here also keeps Linux's own driver for the
++ * controller away, as under stock, so there is one user of the bus.
++ */
++Device (GSA1)
++{
++	Name (_HID, "BOOT0550")
++	Name (_STA, 0x0b)
++
++	Mutex (SMLK, 0)
++	OperationRegion (SMBI, SystemIO, 0x0b00, 0x10)
++	Field (SMBI, ByteAcc, NoLock, Preserve)
++	{
++		HSTS, 8,	/* 0: busy, 1: done, 2 to 4: errors; written ones clear them */
++		Offset (0x02),
++		HCNT, 8,	/* 6: start, 4..2: 2 = byte, 3 = word, 1: stop */
++		HCMD, 8,
++		TXSA, 8,	/* bit 0 = read */
++		DAT0, 8,
++		DAT1, 8,
++	}
++
++	/* control value, address, command, data; returns 1 if the device answered */
++	Method (XFER, 4, Serialized)
++	{
++		Local0 = 4000
++		While (HSTS & 0x01) {
++			Local0--
++			If (Local0 == 0) {
++				HCNT = 0x02
++				HSTS = 0xff
++				Return (0)
++			}
++			Stall (50)
++		}
++		HSTS = 0xbf
++		TXSA = Arg1
++		HCMD = Arg2
++		If ((Arg1 & 0x01) == 0) {
++			DAT0 = Arg3 & 0xff
++			DAT1 = (Arg3 >> 8) & 0xff
++		}
++		HCNT = Arg0
++
++		Local0 = 4000
++		While (Local0) {
++			Local1 = HSTS
++			If (Local1 & 0x02) {
++				HSTS = 0xff
++				If (Local1 & 0x1c) {
++					Return (0)
++				}
++				Return (1)
++			}
++			Local0--
++			Stall (50)
++		}
++		HCNT = 0x02
++		HSTS = 0xff
++		Return (0)
++	}
++
++	/* bus, address, command, data: write a byte, 1 = done */
++	Method (SMM2, 4, Serialized)
++	{
++		If (Arg0 != 2) {
++			Return (0)
++		}
++		Acquire (SMLK, 0xffff)
++		Local0 = XFER (0x48, Arg1 & 0xfe, Arg2, Arg3)
++		Release (SMLK)
++		Return (Local0)
++	}
++
++	/* bus, address, command: read a byte, ffff = no answer */
++	Method (SMM3, 3, Serialized)
++	{
++		If (Arg0 != 2) {
++			Return (0xffff)
++		}
++		Acquire (SMLK, 0xffff)
++		Local0 = 0xffff
++		If (XFER (0x48, Arg1 | 0x01, Arg2, 0)) {
++			Local0 = DAT0
++		}
++		Release (SMLK)
++		Return (Local0)
++	}
++
++	/* bus, address, command, data: write a word, 1 = done */
++	Method (SMM4, 4, Serialized)
++	{
++		If (Arg0 != 2) {
++			Return (0)
++		}
++		Acquire (SMLK, 0xffff)
++		Local0 = XFER (0x4c, Arg1 & 0xfe, Arg2, Arg3)
++		Release (SMLK)
++		Return (Local0)
++	}
++
++	/* bus, address, command: read a word, ffffffff = no answer */
++	Method (SMM5, 3, Serialized)
++	{
++		If (Arg0 != 2) {
++			Return (0xffffffff)
++		}
++		Acquire (SMLK, 0xffff)
++		Local0 = 0xffffffff
++		If (XFER (0x4c, Arg1 | 0x01, Arg2, 0)) {
++			Local0 = (DAT1 << 8) | DAT0
++		}
++		Release (SMLK)
++		Return (Local0)
++	}
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/board-dual.fmd b/src/mainboard/gigabyte/b550_aorus_elite_v2/board-dual.fmd
+new file mode 100644
+index 00000000..9d99eef8
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/board-dual.fmd
+@@ -0,0 +1,11 @@
++# Upper 16 MiB bank of the 32 MiB flash with the stock BIOS in place.
++#
++# Everything below 0xf10000 belongs to Gigabyte. The compressed stock BIOS ends in the 64 KiB
++# erase block at 0xf00000, so rewriting coreboot never erases a byte of it.
++FLASH 16M {
++	STOCK@0x0 0xf10000
++	SWITCH_HEADER@0xf10000 0x1000
++	BIOS_BIN@0xf11000 0x8000
++	FMAP@0xf19000 0x1000
++	COREBOOT(CBFS)@0xf1a000 0xe6000
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c
+index 564cfe67..f7f43025 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c
+@@ -5,6 +5,8 @@
+ #include <console/console.h>
+ 
+ #include "crumbs.h"
++#include "hang_guard.h"
++#include "start_watch.h"
+ 
+ void bootblock_mainboard_early_init(void)
+ {
+@@ -17,4 +19,6 @@ void bootblock_mainboard_init(void)
+ 	/* Environment controller at the vendor's base address. */
+ 	lpc_set_wideio_range(0x0a40, 16);
+ 	print_previous_post_codes();
++	hang_guard_start();
++	start_watch_answer();
+ }
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/crumbs.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/crumbs.c
+index bbc4affb..6cb3d2f9 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/crumbs.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/crumbs.c
+@@ -14,7 +14,14 @@
+  *   0xe9     what was found, bits 8-11
+  *   0xea     CPU threads that answered
+  *   0xeb     magic 0xb5
+- * 0xee and 0xef belong to the probe image (noncar.inc), 0xe0-0xe2 to the SMI trace.
++ *   0xec     how far the UEFI payload got, one bit per mark (B550Crumb.h in edk2)
++ *   0xed     its last mark
++ *
++ * In the ramstage 0xec and 0xed hold the number of console lines instead (low byte first) as long
++ * as the flash log is full. They are cleared before the payload starts.
++ *
++ * Not touched here: 0xe0-0xe2 SMI trace, 0xe3-0xe7 the boot switch in the stock BIOS
++ * (hook.S), 0xee payload choice (payload.c). The probe image counts in 0xee and 0xef.
+  */
+ 
+ #include <arch/io.h>
+@@ -22,6 +29,8 @@
+ #include <console/console.h>
+ #include <types.h>
+ 
++#include <soc/flash_log.h>
++
+ #include "crumbs.h"
+ 
+ #define CRUMB_MAGIC_IDX	0xf2
+@@ -34,6 +43,7 @@
+ #define MILESTONE_CPUS_IDX	0xea
+ #define MILESTONE_MAGIC_IDX	0xeb
+ #define MILESTONE_MAGIC		0xb5
++#define MILESTONE_UEFI_IDX	0xec
+ 
+ static uint8_t previous_codes[CRUMB_SLOTS];
+ static uint8_t previous_pos;
+@@ -42,13 +52,13 @@ static uint8_t previous_milestones[3];
+ static bool previous_milestones_valid;
+ static bool stage_marked;
+ 
+-static uint8_t crumb_read(uint8_t idx)
++uint8_t crumb_read(uint8_t idx)
+ {
+ 	outb(idx, 0x72);
+ 	return inb(0x73);
+ }
+ 
+-static void crumb_write(uint8_t val, uint8_t idx)
++void crumb_write(uint8_t val, uint8_t idx)
+ {
+ 	outb(idx, 0x72);
+ 	outb(val, 0x73);
+@@ -66,6 +76,26 @@ void crumb_cpu_count(uint8_t count)
+ 	crumb_write(count, MILESTONE_CPUS_IDX);
+ }
+ 
++static bool lines_done;
++
++void mainboard_unlogged_line(void)
++{
++	static uint16_t lines;
++
++	if (!ENV_RAMSTAGE || lines_done)
++		return;
++	lines++;
++	crumb_write(lines & 0xff, MILESTONE_UEFI_IDX);
++	crumb_write(lines >> 8, MILESTONE_UEFI_IDX + 1);
++}
++
++void crumb_lines_end(void)
++{
++	lines_done = true;
++	crumb_write(0, MILESTONE_UEFI_IDX);
++	crumb_write(0, MILESTONE_UEFI_IDX + 1);
++}
++
+ void print_previous_post_codes(void)
+ {
+ 	if (previous_milestones_valid)
+@@ -106,6 +136,8 @@ void mainboard_post(uint8_t value)
+ 		crumb_write(BIT(MS_BOOTBLOCK), MILESTONE_BASE);
+ 		crumb_write(0, MILESTONE_BASE + 1);
+ 		crumb_write(0, MILESTONE_CPUS_IDX);
++		crumb_write(0, MILESTONE_UEFI_IDX);
++		crumb_write(0, MILESTONE_UEFI_IDX + 1);
+ 		crumb_write(MILESTONE_MAGIC, MILESTONE_MAGIC_IDX);
+ 	} else if (!stage_marked && !ENV_BOOTBLOCK) {
+ 		crumb_milestone(ENV_RAMSTAGE ? MS_RAMSTAGE : MS_ROMSTAGE);
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/crumbs.h b/src/mainboard/gigabyte/b550_aorus_elite_v2/crumbs.h
+index 466fc7ac..23fc36bf 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/crumbs.h
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/crumbs.h
+@@ -25,5 +25,8 @@ enum b550_milestone {
+ void print_previous_post_codes(void);
+ void crumb_milestone(enum b550_milestone milestone);
+ void crumb_cpu_count(uint8_t count);
++void crumb_lines_end(void);
++uint8_t crumb_read(uint8_t idx);
++void crumb_write(uint8_t val, uint8_t idx);
+ 
+ #endif
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+index 89a641e9..592307fb 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+@@ -7,5 +7,7 @@ chip soc/amd/vermeer
+ 		subsystemid 0x1458 0x5001 inherit
+ 		device ref iommu on end
+ 		device ref lpc_bridge on end
++		device ref internal_bridge_8_2 off end	# SATA inside the CPU, hidden in io.c
++		device ref internal_bridge_8_3 off end
+ 	end
+ end
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/dsdt.asl b/src/mainboard/gigabyte/b550_aorus_elite_v2/dsdt.asl
+index 7b8982a6..3871f482 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/dsdt.asl
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/dsdt.asl
+@@ -13,4 +13,6 @@ DefinitionBlock (
+ 	#include <acpi/dsdt_top.asl>
+ 
+ 	#include <soc.asl>
++
++	#include "acpi/gsa1.asl"
+ }
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/fan.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/fan.c
+new file mode 100644
+index 00000000..b8829708
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/fan.c
+@@ -0,0 +1,314 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * Fans: IT8688E environment controller.
++ *
++ * The stock BIOS programs the fan curves and they stay in the chip over a restart. As long as they
++ * are there nothing is written, only reported. After a power loss with coreboot as the first
++ * firmware the chip is empty; then it gets the same start sequence as from the stock BIOS.
++ *
++ * Source: Gigabyte F20c, module GenericComponent (PEI table at 09c60d24 and 09c61044, CPU sensor
++ * in the DXE part at 9b38), and the registers as F20c leaves them, read on the board.
++ *
++ * Measured on the board (2026-12-22): output 5 is the water pump. With bit 6 of the control registers
++ * clear and register 14 as stock sets it, an output works backwards: duty ff stops the pump. With
++ * bit 6 set the outputs follow the points in bank 2, but without a CPU temperature everything
++ * stops. The empty chip runs the pump at full speed and the fans at about 1600 rpm. So: get the
++ * temperature first, only then the stock settings, and back to the empty chip if there is none.
++ */
++
++#include <arch/io.h>
++#include <device/mmio.h>
++#include <bootstate.h>
++#include <commonlib/helpers.h>
++#include <console/console.h>
++#include <delay.h>
++#include <device/pnp_ops.h>
++#include <superio/hwm5_conf.h>
++#include <timer.h>
++#include <types.h>
++
++#define SIO_PORT	0x2e
++#define SIO_ID		0x8688
++#define SIO_LDN_EC	4
++#define EC_BASE		0x0a40	/* decoded since the bootblock */
++#define PME_BASE	0x0a30
++#define SIO_LDN_GPIO	7
++
++#define EC_FAN_CTL	0x14
++#define  FAN_CTL_STOCK	0xc3	/* no chip default, set by the BIOS */
++#define PWM_AUTO	0xc0	/* follow the points in bank 2 */
++#define EC_CONFIG	0x00
++#define  EC_RESET	0x80
++#define EC_BANK		0x06
++#define  BANK(x)	((x) << 5)
++#define EC_CPU_TEMP	0x2b	/* sensor 3, read from the CPU through SB-TSI */
++
++/* PWM outputs 1-5: control, and the first of its six registers in bank 0 */
++static const uint8_t pwm_ctrl[] = { 0x15, 0x16, 0x17, 0x7f, 0xa7 };
++static const uint8_t pwm_base[] = { 0x60, 0x68, 0x70, 0x78, 0xa0 };
++enum { PUMP = 4 };
++/* As F20c leaves them: control, the six registers, and the points of the curve (bank 2, from 10, 20 ...) */
++static const uint8_t stock_ctrl[] = { 0xd0, 0xd0, 0xd0, 0xc0, 0xd0 };
++static const uint8_t stock_base[][6] = {
++	{ 0x00, 0x14, 0x5a, 0x76, 0x00, 0x00 },
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++	{ 0x00, 0x14, 0x64, 0x69, 0x00, 0x00 },	/* radiator fans */
++	{ 0x00, 0x14, 0x3c, 0x46, 0x1c, 0x00 },
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },	/* water pump, always full */
++};
++static const uint8_t stock_points[][13] = {
++	{ 0x1e, 0x80, 0x40, 0x00, 0x49, 0xea, 0x40, 0x00, 0x4d, 0xb7, 0x40, 0x80, 0x64 },
++	{ 0x00, 0x80, 0x40, 0x00, 0x00, 0x80, 0x40, 0x00, 0x00, 0x80, 0x40, 0x00, 0x00 },
++	{ 0x1e, 0x80, 0x40, 0x00, 0x42, 0x92, 0x40, 0x00, 0x5f, 0xed, 0x40, 0x00, 0x64 },
++	{ 0x1e, 0x80, 0x00, 0x00, 0x28, 0x80, 0x00, 0x00, 0x32, 0xa4, 0x00, 0x00, 0x64 },
++	{ 0x00, 0x80, 0x40, 0x00, 0x00, 0x80, 0x40, 0x00, 0x00, 0x80, 0x40, 0x00, 0x00 },
++};
++static const uint8_t stock_rest[][2] = {
++	{ 0x04, 0xdf }, { 0x0b, 0x40 }, { 0xb5, 0x7f }, { 0xb6, 0x83 }, { 0xb9, 0x7f },
++};
++
++/*
++ * Register, value. The order matters: 5c opens and closes the sensor offsets, 00 starts the chip.
++ * Register 14 of the original table comes last, in stock_fans().
++ */
++static const uint8_t chip_start[][2] = {
++	{ 0x04, 0xff }, { 0x05, 0xff }, { 0x06, 0x00 }, { 0x07, 0x00 }, { 0x08, 0x00 }, { 0x09, 0x80 },
++	{ 0x0a, 0x48 }, { 0x0b, 0x00 }, { 0x0c, 0x30 }, { 0x10, 0xff }, { 0x11, 0xff }, { 0x12, 0xff },
++	{ 0x13, 0x77 }, { 0x1b, 0xff }, { 0x1c, 0xff }, { 0x1d, 0xff },
++	{ 0x30, 0xff }, { 0x31, 0x00 }, { 0x32, 0xff }, { 0x33, 0x00 }, { 0x34, 0xff }, { 0x35, 0x00 },
++	{ 0x36, 0xff }, { 0x37, 0x00 }, { 0x38, 0xff }, { 0x39, 0x00 }, { 0x3a, 0xff }, { 0x3b, 0x00 },
++	{ 0x3c, 0xff }, { 0x3d, 0x00 }, { 0x3e, 0xff }, { 0x3f, 0x00 }, { 0x40, 0x7f }, { 0x41, 0x7f },
++	{ 0x42, 0x7f }, { 0x43, 0x7f }, { 0x44, 0x7f }, { 0x45, 0x7f }, { 0x50, 0xff }, { 0x51, 0x38 },
++	{ 0x52, 0x7f }, { 0x53, 0x7f }, { 0x54, 0x7f }, { 0x55, 0x40 }, { 0x5c, 0x80 }, { 0x56, 0x00 },
++	{ 0x57, 0x00 }, { 0x59, 0x00 }, { 0x5c, 0x60 }, { 0x5d, 0x00 }, { 0x5e, 0x00 }, { 0x5f, 0x00 },
++	{ 0x66, 0x00 }, { 0x67, 0xc0 }, { 0x6e, 0x00 }, { 0x6f, 0xff }, { 0x76, 0x00 },
++	{ 0x84, 0xff }, { 0x85, 0xff }, { 0x86, 0xff }, { 0x87, 0xff }, { 0x98, 0x40 }, { 0x99, 0x97 },
++	{ 0x9c, 0x40 }, { 0x9e, 0xc0 }, { 0x00, 0x19 },
++	{ 0x06, 0x18 }, { 0x07, 0x20 }, { 0x08, 0xff }, { 0x09, 0x98 }, { 0x77, 0x2e }, { 0x7e, 0x00 },
++	{ 0xa6, 0x00 }, { 0xb4, 0x7f }, { 0xb5, 0x00 }, { 0xb6, 0x7f }, { 0xb7, 0x00 }, { 0xb8, 0x7f },
++	{ 0xb9, 0x00 },
++};
++/* CPU sensor behind the chip's SMBus master: write 40 to its configuration (3) ... */
++static const uint8_t tsi_config[][2] = {
++	{ 0x98, 0x40 }, { 0x99, 0x98 }, { 0x9c, 0x03 }, { 0x9d, 0x40 }, { 0x9e, 0x03 },
++};
++/* ... then let the chip read the temperature (1) on its own, as sensor 3 */
++static const uint8_t tsi_poll[][2] = { { 0x99, 0x99 }, { 0x9c, 0x01 }, { 0x9e, 0xf3 } };
++
++/* Tachometers 1-5: low and high byte */
++static const uint8_t tach_lo[] = { 0x0d, 0x0e, 0x0f, 0x80, 0x82 };
++static const uint8_t tach_hi[] = { 0x18, 0x19, 0x1a, 0x81, 0x83 };
++
++/*
++ * Every header can drive its fans by PWM or by voltage. A GPIO of the CPU selects it: high is
++ * PWM, low is voltage, floating reads high. F20c lets all five float ("Auto" in Smart Fan). The
++ * reset leaves pull-downs on them, and PWM fans on a lowered supply tick and run too fast.
++ */
++#define GPIO_FUNCTION(pin)	(0xfed80d00 + (pin))
++#define GPIO_STATE(pin)		(0xfed81500 + 4 * (pin))
++#define  GPIO_DRIVE		0x00f00000	/* pull-up, pull-down, output value, output on */
++
++static void fan_modes_auto(void *unused)
++{
++	static const struct { uint8_t pin, gpio_function; } modes[] = {
++		{ 5, 0 }, { 138, 1 }, { 135, 2 }, { 141, 1 }, { 21, 2 },
++	};
++
++	for (size_t i = 0; i < ARRAY_SIZE(modes); i++) {
++		const uint32_t before = read32p(GPIO_STATE(modes[i].pin));
++
++		write8p(GPIO_FUNCTION(modes[i].pin), modes[i].gpio_function);
++		write32p(GPIO_STATE(modes[i].pin), before & ~GPIO_DRIVE);
++		printk(BIOS_INFO, "FAN: mode pin %u was %08x, now %08x\n", modes[i].pin, before,
++		       read32p(GPIO_STATE(modes[i].pin)));
++	}
++}
++BOOT_STATE_INIT_ENTRY(BS_PRE_DEVICE, BS_ON_ENTRY, fan_modes_auto, NULL);
++
++static uint8_t sio_read(uint8_t reg)
++{
++	outb(reg, SIO_PORT);
++	return inb(SIO_PORT + 1);
++}
++
++static void sio_write(uint8_t reg, uint8_t value)
++{
++	outb(reg, SIO_PORT);
++	outb(value, SIO_PORT + 1);
++}
++
++static void sio_enter(void)
++{
++	outb(0x87, SIO_PORT);
++	outb(0x01, SIO_PORT);
++	outb(0x55, SIO_PORT);
++	outb(0x55, SIO_PORT);
++}
++
++static void sio_exit(void)
++{
++	sio_write(0x02, 0x02);
++}
++
++static bool find_ec(void)
++{
++	bool found = false;
++
++	sio_enter();
++	if ((sio_read(0x20) << 8 | sio_read(0x21)) == SIO_ID) {
++		sio_write(0x07, SIO_LDN_EC);
++		const uint16_t base = sio_read(0x60) << 8 | sio_read(0x61);
++		const uint8_t active = sio_read(0x30);
++
++		printk(BIOS_INFO, "FAN: chip was %s at %04x\n", active & 1 ? "on" : "off", base);
++		if (base != EC_BASE || !(active & 1)) {
++			sio_write(0x60, EC_BASE >> 8);
++			sio_write(0x61, EC_BASE & 0xff);
++			sio_write(0x62, PME_BASE >> 8);
++			sio_write(0x63, PME_BASE & 0xff);
++			sio_write(0x30, 1);
++		}
++		/* Reset value 9: the chip would hold the ACPI interrupt for ever. F20c: none. */
++		sio_write(0x70, 0);
++		found = true;
++	}
++	sio_exit();
++	return found;
++}
++
++static uint8_t ec(uint8_t reg)
++{
++	return pnp_read_hwm5_index(EC_BASE, reg);
++}
++
++static void ec_write(uint8_t reg, uint8_t value)
++{
++	pnp_write_hwm5_index(EC_BASE, reg, value);
++}
++
++static void ec_table(const uint8_t (*table)[2], size_t count)
++{
++	for (size_t i = 0; i < count; i++)
++		ec_write(table[i][0], table[i][1]);
++}
++
++static uint32_t rpm(size_t fan)
++{
++	const uint16_t count = ec(tach_hi[fan]) << 8 | ec(tach_lo[fan]);
++
++	return count && count != 0xffff ? 675000 / count : 0;
++}
++
++/* The stock BIOS (or stock_fans) was here: its fan control value, and every output follows its curve */
++static bool fans_are_set(void)
++{
++	for (size_t i = 0; i < ARRAY_SIZE(pwm_ctrl); i++) {
++		if ((ec(pwm_ctrl[i]) & PWM_AUTO) != PWM_AUTO)
++			return false;
++	}
++	return ec(EC_FAN_CTL) == FAN_CTL_STOCK;
++}
++
++static bool cpu_temp_ok(void)
++{
++	const uint8_t temp = ec(EC_CPU_TEMP);
++
++	return temp >= 10 && temp <= 110;
++}
++
++/* The chip as after a power loss: pump at full speed, fans at about 1600 rpm, needs no temperature */
++static void empty_chip(void)
++{
++	ec_write(EC_BANK, BANK(0));
++	ec_write(EC_CONFIG, EC_RESET);
++	mdelay(300);
++	ec_write(pwm_ctrl[3], 0);	/* the reset leaves these two */
++	ec_write(pwm_ctrl[4], 0);
++	ec_write(0x0c, 0x30);		/* speed counters 4 and 5 */
++	ec_write(0x13, 0x77);		/* 1-3 */
++}
++
++/* Only with a valid CPU temperature: without one these settings stop the pump and all fans. */
++static void stock_fans(void)
++{
++	ec_write(EC_BANK, BANK(2));
++	for (size_t i = 0; i < ARRAY_SIZE(stock_points); i++) {
++		for (size_t j = 0; j < ARRAY_SIZE(stock_points[0]); j++)
++			ec_write(0x10 * (i + 1) + j, stock_points[i][j]);
++	}
++	ec_write(EC_BANK, BANK(0));
++	ec_table(stock_rest, ARRAY_SIZE(stock_rest));
++	for (size_t i = 0; i < ARRAY_SIZE(stock_base); i++) {
++		for (size_t j = 0; j < ARRAY_SIZE(stock_base[0]); j++)
++			ec_write(pwm_base[i] + j, stock_base[i][j]);
++	}
++	ec_write(EC_FAN_CTL, FAN_CTL_STOCK);
++	for (size_t i = 0; i < ARRAY_SIZE(pwm_ctrl); i++)
++		ec_write(pwm_ctrl[i], stock_ctrl[i]);
++}
++
++static void start_fans(void)
++{
++	empty_chip();
++
++	/* The pins of the chip's SMBus master instead of a GPIO */
++	sio_enter();
++	sio_write(0x07, SIO_LDN_GPIO);
++	sio_write(0x2a, sio_read(0x2a) & ~0x40);
++	sio_exit();
++
++	ec_table(chip_start, ARRAY_SIZE(chip_start));
++	ec_write(EC_BANK, BANK(0));
++
++	ec_table(tsi_config, ARRAY_SIZE(tsi_config));
++	mdelay(2);
++	ec_table(tsi_poll, ARRAY_SIZE(tsi_poll));
++	/* Bank 2, register 1e: sensor 3 is the CPU; stock writes it as fe00021e */
++	ec_write(EC_BANK, BANK(2));
++	ec_write(0x1e, (ec(0x1e) & 0xf2) | 0x02);
++	ec_write(EC_BANK, BANK(0));
++	ec_write(0x51, ec(0x51) & ~0x24);	/* no thermistor on sensor 3 */
++
++	if (wait_ms(1000, cpu_temp_ok())) {
++		stock_fans();
++		printk(BIOS_INFO, "FAN: chip was empty, stock settings written\n");
++	}
++}
++
++static void report_fans(void *unused)
++{
++	if (!find_ec()) {
++		printk(BIOS_WARNING, "FAN: no IT8688E\n");
++		return;
++	}
++	if (fans_are_set()) {
++		/* The settings survive the reset, the polling of the CPU temperature does not. */
++		ec_table(tsi_poll, ARRAY_SIZE(tsi_poll));
++		printk(BIOS_INFO, "FAN: set by the stock BIOS, not changed\n");
++	} else {
++		start_fans();
++	}
++	if (!wait_ms(1000, cpu_temp_ok())) {
++		printk(BIOS_ERR, "FAN: no CPU temperature (%02x), pump and fans on the chip's own speed\n",
++		       ec(EC_CPU_TEMP));
++		empty_chip();
++	} else if (!wait_ms(4000, rpm(PUMP) > 500)) {
++		printk(BIOS_ERR, "FAN: the water pump does not turn, trying the chip's own speed\n");
++		empty_chip();
++	}
++
++	printk(BIOS_INFO, "FAN: config %02x bank %02x tach %02x main %02x mode %02x, "
++	       "sensors %02x %02x, CPU %d C\n", ec(0x00), ec(0x06), ec(0x0c), ec(0x13), ec(0x14),
++	       ec(0x51), ec(0x55), (int8_t)ec(0x2b));
++
++	for (size_t i = 0; i < ARRAY_SIZE(pwm_ctrl); i++) {
++		const uint8_t base = pwm_base[i], ctrl = ec(pwm_ctrl[i]);
++
++		printk(BIOS_INFO, "FAN: %zu control %02x (%s) duty %02x slope %02x temps %02x %02x %02x, "
++		       "%u rpm\n", i + 1, ctrl, ctrl & 0x80 ? "curve" : "fixed", ec(base + 3),
++		       ec(base + 4), ec(base), ec(base + 1), ec(base + 2),
++		       rpm(i));
++	}
++}
++BOOT_STATE_INIT_ENTRY(BS_WRITE_TABLES, BS_ON_ENTRY, report_fans, NULL);
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/fast.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/fast.c
+new file mode 100644
+index 00000000..40ab2f1e
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/fast.c
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * The speed features of the stock firmware (B550_FAST). Everything here repeats what the
++ * F20c firmware does, taken from a trace of its complete boot in an emulator and compared
++ * with the running board. The mechanism of most steps comes from the MS-7B86 port, which
++ * runs them on a 5950X; the values are this board's.
++ */
++
++#include <soc/pci_windows.h>
++#include <types.h>
++
++bool vermeer_above_4g_window(void)
++{
++	return true;
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/groups.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/groups.c
+new file mode 100644
+index 00000000..366a780d
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/groups.c
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * Which settings of F20c this start uses beyond the necessary ones. The fast image uses all
++ * of them, the careful one those of CAREFUL_GROUPS. For one start, tools/b550_boot.py can choose others: CMOS
++ * bank 1 index 0xee holds 'G' and 0xef one bit per enum vendor_group. That way one image in
++ * the chip is enough to find out what a group does on the board. 0xee also carries the
++ * payload choice (payload.c), with another letter.
++ */
++
++#include <commonlib/bsd/helpers.h>
++#include <console/console.h>
++
++#include "crumbs.h"
++#include "groups.h"
++
++#define CHOICE_IDX	0xee
++#define GROUPS_IDX	0xef
++
++#define CAREFUL_GROUPS	(BIT(GROUP_POWER) | BIT(GROUP_USB))
++
++bool vendor_group(enum vendor_group group)
++{
++	static uint8_t groups;
++	static bool known;
++
++	if (!known) {
++		const bool chosen = CONFIG(B550_DUAL) && crumb_read(CHOICE_IDX) == 'G';
++
++		groups = CONFIG(B550_FAST) ? 0xff : CAREFUL_GROUPS;
++		if (chosen) {
++			groups = crumb_read(GROUPS_IDX);
++			crumb_write(0, CHOICE_IDX);
++		}
++		known = true;
++		printk(BIOS_INFO, "F20c settings: groups %02x%s\n", groups,
++		       chosen ? ", chosen for this start" : "");
++	}
++	return groups & BIT(group);
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/groups.h b/src/mainboard/gigabyte/b550_aorus_elite_v2/groups.h
+new file mode 100644
+index 00000000..3514e8fa
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/groups.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef B550_GROUPS_H
++#define B550_GROUPS_H
++
++#include <types.h>
++
++/* Settings of F20c that can be switched on and off for one start, see groups.c. */
++enum vendor_group {
++	GROUP_FABRIC,		/* ports between the PCIe side and the data fabric */
++	GROUP_CREDITS,		/* request credits, burst lengths and time slots */
++	GROUP_HUB,		/* the rest of the PCIe root complex */
++	GROUP_LINK,		/* straps and link registers around the training */
++	GROUP_CHIPSET_SPEED,	/* chipset link to Gen3 */
++	GROUP_IOMMU,		/* I/O memory unit */
++	GROUP_USB,		/* signals of the CPU's USB ports */
++	GROUP_POWER,		/* the CPU's power management and CPPC */
++};
++
++bool vendor_group(enum vendor_group group);
++
++#endif
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/hang_guard.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/hang_guard.c
+new file mode 100644
+index 00000000..8f804746
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/hang_guard.c
+@@ -0,0 +1,74 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * Way back for a test start that hangs.
++ *
++ * "Start coreboot once" (hook.S) is for trying an image, and any reset after it leads back to the
++ * vendor BIOS. If such a start hangs, the FCH watchdog does that reset after four minutes, so
++ * nobody has to be at the reset button. Linux's sp5100_tco driver stops the watchdog when it
++ * loads. In the "always" mode of the switch it stays off: a boot menu may wait as long as it likes.
++ *
++ * Registers as in Linux's sp5100_tco.h (EFCH_PM_DECODEEN, SP5100_WDT_CONTROL).
++ */
++
++#include <amdblocks/acpimmio.h>
++#include <console/console.h>
++#include <device/mmio.h>
++#include <types.h>
++
++#include "crumbs.h"
++#include "hang_guard.h"
++
++/* hook.S clears the mode before a single start and leaves it alone in the "always" mode */
++#define SWITCH_MAGIC_IDX	0xe3
++#define   SWITCH_MAGIC		0x5c
++#define SWITCH_MODE_IDX		0xe4
++#define SWITCH_MODE_INV_IDX	0xe5
++#define   SWITCH_MODE_ALWAYS	3
++
++#define GUARD_SECONDS		240
++
++#define PM_WDT_DECODE		0x00
++#define   PM_WDT_DECODE_EN	BIT(7)
++#define PM_WDT_CONFIG		0x03
++#define   PM_WDT_DISABLE	(BIT(3) | BIT(2))
++#define   PM_WDT_ONE_SECOND	(BIT(1) | BIT(0))
++
++#define WDT_CONTROL		0x00
++#define   WDT_RUN		BIT(0)
++#define   WDT_FIRED		BIT(1)
++#define   WDT_POWER_OFF		BIT(2)	/* 0: reset */
++#define   WDT_DISABLED		BIT(3)
++#define   WDT_TRIGGER		BIT(7)
++#define WDT_COUNT		0x04
++
++void hang_guard_start(void)
++{
++	uint32_t control;
++
++	if (crumb_read(SWITCH_MAGIC_IDX) == SWITCH_MAGIC &&
++	    crumb_read(SWITCH_MODE_IDX) == SWITCH_MODE_ALWAYS &&
++	    crumb_read(SWITCH_MODE_INV_IDX) == (uint8_t)~SWITCH_MODE_ALWAYS)
++		return;
++
++	pm_write8(PM_WDT_CONFIG, (pm_read8(PM_WDT_CONFIG) & ~PM_WDT_DISABLE) | PM_WDT_ONE_SECOND);
++	pm_write8(PM_WDT_DECODE, pm_read8(PM_WDT_DECODE) | PM_WDT_DECODE_EN);
++
++	control = read32(acpimmio_wdt + WDT_CONTROL);
++	if (control & WDT_DISABLED) {
++		printk(BIOS_WARNING, "Hang guard: the FCH watchdog is not available (%08x)\n",
++		       control);
++		return;
++	}
++	const bool fired = control & WDT_FIRED;
++
++	control &= ~(WDT_RUN | WDT_POWER_OFF | WDT_TRIGGER);
++	write32(acpimmio_wdt + WDT_CONTROL, control);
++	write32(acpimmio_wdt + WDT_COUNT, GUARD_SECONDS);
++	control = (control & ~WDT_FIRED) | WDT_RUN;
++	write32(acpimmio_wdt + WDT_CONTROL, control);
++	write32(acpimmio_wdt + WDT_CONTROL, control | WDT_TRIGGER);
++	printk(BIOS_INFO, "Hang guard: back to the vendor BIOS in %u s unless the OS stops it%s, "
++	       "control %08x count %u\n", GUARD_SECONDS, fired ? " (it had fired before)" : "",
++	       read32(acpimmio_wdt + WDT_CONTROL), read32(acpimmio_wdt + WDT_COUNT));
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/hang_guard.h b/src/mainboard/gigabyte/b550_aorus_elite_v2/hang_guard.h
+new file mode 100644
+index 00000000..7ab0525d
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/hang_guard.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef B550_HANG_GUARD_H
++#define B550_HANG_GUARD_H
++
++void hang_guard_start(void);
++
++#endif
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/io.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/io.c
+new file mode 100644
+index 00000000..4d0cb4b2
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/io.c
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/* On-die devices as the stock firmware leaves them. Method from the MS-7C02 port. */
++
++#include <amdblocks/aoac.h>
++#include <amdblocks/acpimmio.h>
++#include <amdblocks/smn.h>
++#include <bootstate.h>
++#include <console/console.h>
++#include <device/device.h>
++#include <device/pci.h>
++#include <device/pci_def.h>
++#include <device/pci_ids.h>
++#include <device/pci_ops.h>
++#include <soc/aoac_defs.h>
++#include <soc/nbif.h>
++#include <soc/pci_windows.h>
++#include <timer.h>
++
++/*
++ * Live value under F20c. An interrupt of a function whose bit is clear never reaches the
++ * IOAPIC or the CPU: without bits 3 and 4 the CPU's own USB controller and the audio
++ * controller are dead in the OS.
++ */
++#define NBIF_IRQ_STOCK		0x0001011a
++
++/* The HDA controller mirrors this writable register into its subsystem ID. */
++#define HDA_SUBSYSTEM_ID	0x4c
++#define HDA_SSID		0xa0cf1458
++
++/*
++ * The CPU's two internal SATA controllers sit behind bridges 00:08.2 and 00:08.3. The board does
++ * not use them and nobody sets them up: the UEFI payload froze the board on the first access to
++ * their registers. F20c hides both bridges with this value (BridgeDis, bit 1, CfgDis, bit 18).
++ */
++#define IOHC_SATA_BRIDGE_CNTL(i)	(0x13b39404U + VERMEER_NBIO_SMN_OFFSET + (i) * 0x400U)
++#define IOHC_BRIDGE_HIDDEN		0x00040007
++
++static void hide_sata_bridges(void)
++{
++	for (unsigned int i = 0; i < 2; i++) {
++		const pci_devfn_t bridge = PCI_DEV(0, 8, 2 + i);
++
++		smn_write32(IOHC_SATA_BRIDGE_CNTL(i),
++			    smn_read32(IOHC_SATA_BRIDGE_CNTL(i)) | IOHC_BRIDGE_HIDDEN);
++		if (pci_s_read_config32(bridge, PCI_VENDOR_ID) != 0xffffffff)
++			printk(BIOS_ERR, "Bridge 00:08.%u of the unused SATA is still visible\n",
++			       2 + i);
++	}
++}
++
++static void hide_nbif_function(uint32_t reg, uint16_t device)
++{
++	const uint32_t value = smn_read32(reg);
++
++	if ((uint16_t)value == device && (value & NBIF_FUNCTION_ENABLE))
++		smn_write32(reg, value & ~NBIF_FUNCTION_ENABLE);
++}
++
++/* The stock firmware hides the NTB, both PTDMA engines and the SD controller. */
++static void hide_unused(void *unused)
++{
++	const pci_devfn_t sd = PCI_DEV(0, 0x14, 6);
++	const uint32_t id = ((uint32_t)PCI_DID_AMD_FAM17H_MODEL18H_SD << 16) | PCI_VID_AMD;
++
++	hide_sata_bridges();
++	hide_nbif_function(NBIF_NTB_ID, 0x148b);
++	hide_nbif_function(NBIF_PTDMA0_ID, 0x1498);
++	hide_nbif_function(NBIF_PTDMA1_ID, 0x1498);
++
++	if (pci_s_read_config32(sd, PCI_VENDOR_ID) != id)
++		return;
++
++	const uint8_t ctl = aoac_read8(AOAC_DEV_D3_CTL(FCH_AOAC_DEV_SD));
++
++	if (ctl == 0xff || !(ctl & FCH_AOAC_PWR_ON_DEV))
++		return;
++	power_off_aoac_device(FCH_AOAC_DEV_SD);
++	if (!wait_ms(100, pci_s_read_config32(sd, PCI_VENDOR_ID) == 0xffffffff))
++		printk(BIOS_WARNING, "SD controller still visible after power down\n");
++}
++BOOT_STATE_INIT_ENTRY(BS_PRE_DEVICE, BS_ON_ENTRY, hide_unused, NULL);
++
++static void setup_hda(void *unused)
++{
++	struct device *hda = dev_find_device(PCI_VID_AMD, PCI_DID_AMD_FAM17H_MODEL70H_HDA,
++					     NULL);
++
++	/* The codec is searched with interrupts gated otherwise. */
++	smn_write32(NBIF_IRQ_ENABLE, smn_read32(NBIF_IRQ_ENABLE) | NBIF_HDA_IRQ);
++	if (hda && hda->enabled)
++		pci_write_config32(hda, HDA_SUBSYSTEM_ID, HDA_SSID);
++}
++BOOT_STATE_INIT_ENTRY(BS_DEV_ENABLE, BS_ON_ENTRY, setup_hda, NULL);
++
++static void open_irq_gates(void *unused)
++{
++	smn_write32(NBIF_IRQ_ENABLE, smn_read32(NBIF_IRQ_ENABLE) | NBIF_IRQ_STOCK);
++	printk(BIOS_INFO, "NBIF interrupt gates: %08x\n", smn_read32(NBIF_IRQ_ENABLE));
++}
++BOOT_STATE_INIT_ENTRY(BS_DEV_INIT, BS_ON_EXIT, open_irq_gates, NULL);
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/io_die.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/io_die.c
+new file mode 100644
+index 00000000..f46868dd
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/io_die.c
+@@ -0,0 +1,196 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * Registers of the I/O die that F20c sets and the SoC code does not, in switchable groups
++ * (groups.c). F20c writes them before the first link is trained. The port settings of the
++ * data fabric (0x0500xxxx) must not come later: written for the first time after the training,
++ * with devices already behind the links, they stopped the board while the bus of the graphics
++ * card was scanned (2026-12-22, tenth start). F20c clears 0x05000000 before them and
++ * writes five registers at 0x1471xxxx right after them. Without these six writes the board reset
++ * itself while Linux started (starts 58 and 59), with them it works (start 74). The five always
++ * read ffffffff, also under F20c, so it is not known which of the six writes matter.
++ */
++
++#include <amdblocks/smn.h>
++#include <bootstate.h>
++#include <commonlib/helpers.h>
++#include <console/console.h>
++#include <device/device.h>
++#include <device/pci_ops.h>
++#include <soc/dxio_board.h>
++#include <types.h>
++
++#include "groups.h"
++#include "io_die_regs.h"
++
++static enum vendor_group group_of(uint32_t addr)
++{
++	/* Probably the other side of the five ports at 0x0500xxxx. */
++	if (addr >> 16 == 0x0500 || addr >> 16 == 0x1471)
++		return GROUP_FABRIC;
++	if ((addr >= 0x13e14400 && addr < 0x13e16000) || (addr >= 0x15e00400 && addr < 0x15e02000))
++		return GROUP_CREDITS;
++	return GROUP_HUB;
++}
++
++static void write_io_die(const struct io_die_reg *regs, size_t count, const char *when)
++{
++	unsigned int used = 0, changed = 0, bad = 0;
++
++	for (size_t i = 0; i < count; i++) {
++		if (!vendor_group(group_of(regs[i].addr)))
++			continue;
++		used++;
++		const uint32_t old = smn_read32(regs[i].addr);
++		const uint32_t want = (old & ~regs[i].mask) | regs[i].value;
++
++		if (old == want)
++			continue;
++		smn_write32(regs[i].addr, want);
++		changed++;
++		const uint32_t now = smn_read32(regs[i].addr);
++		if ((now & regs[i].mask) == regs[i].value)
++			continue;
++		bad++;
++		printk(BIOS_INFO, "I/O die: [%08x] %08x -> %08x, wanted %08x\n", regs[i].addr,
++		       old, now, want);
++	}
++	if (used)
++		printk(BIOS_INFO, "I/O die: %u registers %s, %u changed, %u refused\n", used,
++		       when, changed, bad);
++}
++
++/*
++ * IOHC_Bridge_CNTL of the 18 root ports and the three internal ones: a device that is not
++ * ready yet may answer a configuration read with "retry" (bit 18). The port of the chipset
++ * also passes on the APIC range at 0xfec30000, where the chipset has its GPIOs.
++ */
++static void set_bridge_control(void)
++{
++	static const uint32_t internal[] = { 0x13e38004, 0x13e39004, 0x13e3c004 };
++
++	for (unsigned int i = 0; i < 18; i++) {
++		const uint32_t reg = 0x13e31004 + i * 0x400;
++
++		smn_write32(reg, smn_read32(reg) | (i == 1 ? 0x30840000 : BIT(18)));
++	}
++	for (size_t i = 0; i < ARRAY_SIZE(internal); i++)
++		smn_write32(internal[i], smn_read32(internal[i]) | BIT(18));
++}
++
++void mainboard_before_links(void)
++{
++	write_io_die(before_links, ARRAY_SIZE(before_links), "before the links");
++	write_io_die(after_links, ARRAY_SIZE(after_links), "of the second list");
++}
++
++/* F20c sets these bits of both PCIe cores late; they survive a restart, only a cold start lacks them. */
++static void set_pcie_cores(void)
++{
++	static const uint32_t cores[] = { 0x1148018c, 0x1188018c };
++
++	for (size_t i = 0; i < ARRAY_SIZE(cores); i++) {
++		const uint32_t old = smn_read32(cores[i]);
++
++		smn_write32(cores[i], old | 0x4060);
++		printk(BIOS_INFO, "I/O die: PCIe core [%08x] %08x -> %08x\n", cores[i], old,
++		       smn_read32(cores[i]));
++	}
++}
++
++void mainboard_links_trained(void)
++{
++	set_pcie_cores();
++	if (vendor_group(GROUP_HUB))
++		set_bridge_control();
++	/* F20c repeats them here. Changes would show that the training touched them. */
++	write_io_die(after_links, ARRAY_SIZE(after_links), "again after the links");
++}
++
++/* Bits of the feature register that F20c hides: x2APIC and the guest APIC. */
++#define IOMMU_FEATURES		0x80
++#define  IOMMU_FEATURES_OFF	(BIT(2) | BIT(7))
++
++/*
++ * F20c does this in its last phase, before a system can switch the unit on: the registers of
++ * l1 and l2 and the features first, those of last just before the system starts.
++ */
++static void set_iommu(void *unused)
++{
++	static const struct io_die_reg l1[] = {
++		{ 0x1c, 0xffffffff, 0x70021040 },
++		{ 0x38, 0xdffffff7, 0x19000000 },
++		{ 0x9c, 0xffffffff, 0x00000006 },
++		{ 0xc8, 0xdbffffff, 0x00000005 },
++		{ 0xcc, 0xffffffff, 0x80107f70 },
++		{ 0xd4, 0xffffffff, 0x00000001 },
++	}, l2[] = {
++		{ 0x1420111c, 0x0000ffff, 0x00000007 },
++		{ 0x14201130, 0x00fff000, 0x00049000 },
++		{ 0x14201150, 0xffefffff, 0x02007140 },
++		{ 0x14201158, 0xffffffff, 0x00000002 },
++		{ 0x14201200, 0xffffffff, 0x00000001 },
++		{ 0x14201250, 0xffffffff, 0x00004949 },
++		{ 0x15a000c0, 0xffffffff, 0x00000001 },
++		{ 0x15a000d0, 0xffffffff, 0x00004949 },
++	}, last[] = {
++		{ 0x14a00034, 0x00000400, 0x00000400 },
++		{ 0x14e00034, 0x00000400, 0x00000400 },
++		{ 0x15200034, 0x00000400, 0x00000400 },
++		{ 0x15600034, 0x00000400, 0x00000400 },
++		{ 0x14a00038, 0x00000008, 0x00000008 },
++		{ 0x14e00038, 0x00000008, 0x00000008 },
++		{ 0x15200038, 0x00000008, 0x00000008 },
++		{ 0x15600038, 0x00000008, 0x00000008 },
++		{ 0x14200004, 0x00000040, 0x00000040 },
++		{ 0x15a00040, 0x00000008, 0x00000008 },
++		{ 0x15a00050, 0x00000008, 0x00000008 },
++		{ 0x15a00060, 0x00000008, 0x00000008 },
++		{ 0x14201140, 0x00000008, 0x00000008 },
++		{ 0x14201288, 0x00000006, 0x00000006 },
++	};
++
++	if (!vendor_group(GROUP_IOMMU))
++		return;
++	for (uint32_t base = 0x14a00000; base <= 0x15600000; base += 0x400000)
++		for (size_t i = 0; i < ARRAY_SIZE(l1); i++)
++			smn_write32(base + l1[i].addr,
++				    (smn_read32(base + l1[i].addr) & ~l1[i].mask) | l1[i].value);
++	for (size_t i = 0; i < ARRAY_SIZE(l2); i++)
++		smn_write32(l2[i].addr, (smn_read32(l2[i].addr) & ~l2[i].mask) | l2[i].value);
++
++	struct device *iommu = pcidev_on_root(0, 2);
++	if (iommu)
++		pci_and_config32(iommu, IOMMU_FEATURES, ~IOMMU_FEATURES_OFF);
++
++	unsigned int changed = 0;
++	for (size_t i = 0; i < ARRAY_SIZE(last); i++) {
++		const uint32_t old = smn_read32(last[i].addr);
++
++		if ((old & last[i].mask) == last[i].value)
++			continue;
++		smn_write32(last[i].addr, (old & ~last[i].mask) | last[i].value);
++		changed++;
++	}
++	printk(BIOS_INFO, "I/O die: I/O memory unit set up as F20c does, features %08x, %u of %zu late registers changed\n",
++	       iommu ? pci_read_config32(iommu, IOMMU_FEATURES) : 0, changed, ARRAY_SIZE(last));
++}
++BOOT_STATE_INIT_ENTRY(BS_DEV_INIT, BS_ON_EXIT, set_iommu, NULL);
++
++static void compare_io_die(void *unused)
++{
++	unsigned int differ = 0;
++
++	for (size_t i = 0; i < ARRAY_SIZE(expected); i++) {
++		const uint32_t now = smn_read32(expected[i].addr);
++
++		if (now == expected[i].value)
++			continue;
++		differ++;
++		printk(BIOS_INFO, "I/O die: [%08x] is %08x, F20c has %08x\n", expected[i].addr,
++		       now, expected[i].value);
++	}
++	printk(BIOS_INFO, "I/O die: %u of %zu compared registers differ from F20c\n", differ,
++	       ARRAY_SIZE(expected));
++}
++BOOT_STATE_INIT_ENTRY(BS_WRITE_TABLES, BS_ON_ENTRY, compare_io_die, NULL);
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/io_die_regs.h b/src/mainboard/gigabyte/b550_aorus_elite_v2/io_die_regs.h
+new file mode 100644
+index 00000000..470fd94b
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/io_die_regs.h
+@@ -0,0 +1,348 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * I/O die registers as the F20c firmware leaves them: request credits and arbitration
++ * between the PCIe links, the on-die devices and memory. Every entry has the same value
++ * in a trace of a complete F20c boot, on the running board, and (masked entries) in the
++ * MS-7B86 comparison, which also gives the bits that differ under coreboot.
++ */
++
++struct io_die_reg {
++	uint32_t addr, mask, value;
++};
++
++/* Written before the links are trained */
++static const struct io_die_reg before_links[] = {
++	{ 0x1042358c, 0x00000001, 0x00000001 },
++	{ 0x104235cc, 0x00000400, 0x00000400 },
++	{ 0x10431800, 0x80000000, 0x80000000 },
++	{ 0x10431804, 0x00000010, 0x00000010 },
++	{ 0x10434008, 0x00030000, 0x00030000 },
++	{ 0x1043400c, 0x00000001, 0x00000000 },
++	{ 0x10434010, 0x00400000, 0x00400000 },
++	{ 0x10434208, 0x00030000, 0x00030000 },
++	{ 0x1043420c, 0x00000001, 0x00000000 },
++	{ 0x10434210, 0x00400000, 0x00400000 },
++	{ 0x1043421c, 0x00500000, 0x00500000 },
++	{ 0x10434408, 0x00030000, 0x00030000 },
++	{ 0x1043440c, 0x00000001, 0x00000000 },
++	{ 0x10434410, 0x00400000, 0x00400000 },
++	{ 0x1043441c, 0x00500000, 0x00500000 },
++	{ 0x1043a010, 0x10000000, 0x10000000 },
++	{ 0x1043a21c, 0x00000183, 0x00000083 },
++	{ 0x1043a220, 0x00000001, 0x00000001 },
++	{ 0x1082358c, 0x00000001, 0x00000001 },
++	{ 0x108235cc, 0x00000400, 0x00000400 },
++	{ 0x10831800, 0x80000000, 0x80000000 },
++	{ 0x10831804, 0x00000010, 0x00000010 },
++	{ 0x10834008, 0x00030000, 0x00030000 },
++	{ 0x1083400c, 0x00000001, 0x00000000 },
++	{ 0x10834010, 0x00400000, 0x00400000 },
++	{ 0x10834208, 0x00030000, 0x00030000 },
++	{ 0x1083420c, 0x00000001, 0x00000000 },
++	{ 0x10834210, 0x00400000, 0x00400000 },
++	{ 0x1083421c, 0x00500000, 0x00500000 },
++	{ 0x10834408, 0x00030000, 0x00030000 },
++	{ 0x1083440c, 0x00000001, 0x00000000 },
++	{ 0x10834410, 0x00400000, 0x00400000 },
++	{ 0x1083441c, 0x00500000, 0x00500000 },
++	{ 0x10834608, 0x00030000, 0x00030000 },
++	{ 0x1083460c, 0x00000001, 0x00000000 },
++	{ 0x10834610, 0x00400000, 0x00400000 },
++	{ 0x1083461c, 0x00500000, 0x00500000 },
++	{ 0x10834808, 0x00030000, 0x00030000 },
++	{ 0x1083480c, 0x00000001, 0x00000000 },
++	{ 0x10834810, 0x00400000, 0x00400000 },
++	{ 0x1083481c, 0x00500000, 0x00500000 },
++	{ 0x10835008, 0x00030000, 0x00030000 },
++	{ 0x1083500c, 0x00000001, 0x00000000 },
++	{ 0x10835010, 0x00400000, 0x00400000 },
++	{ 0x1083501c, 0x00500000, 0x00500000 },
++	{ 0x10836008, 0x00030000, 0x00030000 },
++	{ 0x1083600c, 0x00000001, 0x00000000 },
++	{ 0x10836010, 0x00400000, 0x00400000 },
++	{ 0x1083601c, 0x00500000, 0x00500000 },
++	{ 0x1083a010, 0x10000000, 0x10000000 },
++	{ 0x1083a21c, 0x00000183, 0x00000083 },
++	{ 0x1083a220, 0x00000001, 0x00000001 },
++	{ 0x10c2358c, 0x00000001, 0x00000001 },
++	{ 0x10c235cc, 0x00000400, 0x00000400 },
++	{ 0x10c31800, 0x80000000, 0x80000000 },
++	{ 0x10c31804, 0x00000010, 0x00000010 },
++	{ 0x10c34008, 0x00030000, 0x00030000 },
++	{ 0x10c3400c, 0x00000001, 0x00000000 },
++	{ 0x10c34010, 0x00400000, 0x00400000 },
++	{ 0x10c34208, 0x00030000, 0x00030000 },
++	{ 0x10c3420c, 0x00000001, 0x00000000 },
++	{ 0x10c34210, 0x00400000, 0x00400000 },
++	{ 0x10c3421c, 0x00500000, 0x00500000 },
++	{ 0x10c34408, 0x00030000, 0x00030000 },
++	{ 0x10c3440c, 0x00000001, 0x00000000 },
++	{ 0x10c34410, 0x00400000, 0x00400000 },
++	{ 0x10c3441c, 0x00500000, 0x00500000 },
++	{ 0x10c3a010, 0x10000000, 0x10000000 },
++	{ 0x10c3a21c, 0x00000183, 0x00000083 },
++	{ 0x10c3a220, 0x00000001, 0x00000001 },
++	{ 0x13e10028, 0x02620006, 0x02620006 },
++	{ 0x13e10044, 0x00000100, 0x00000100 },
++	{ 0x13e10118, 0x00000001, 0x00000000 },
++	{ 0x13e10190, 0x00002200, 0x00002200 },
++	{ 0x13e10230, 0x00000001, 0x00000001 },
++	{ 0x13e10348, 0x00000001, 0x00000001 },
++	{ 0x13e14044, 0x1030102f, 0x1030102f },
++	{ 0x13e14400, 0x08080808, 0x08080808 },
++	{ 0x13e14404, 0x08080808, 0x08080808 },
++	{ 0x13e14408, 0x21212121, 0x21212121 },
++	{ 0x13e1440c, 0x21212121, 0x21212121 },
++	{ 0x13e14410, 0xffffffff, 0x02020202 },
++	{ 0x13e14414, 0xffffffff, 0x02020202 },
++	{ 0x13e14430, 0x08080808, 0x08080808 },
++	{ 0x13e14434, 0x08080808, 0x08080808 },
++	{ 0x13e14440, 0xffffffff, 0x02020202 },
++	{ 0x13e14444, 0xffffffff, 0x02020202 },
++	{ 0x13e14804, 0x08080808, 0x08080808 },
++	{ 0x13e14808, 0x08080808, 0x08080808 },
++	{ 0x13e1480c, 0x21212121, 0x21212121 },
++	{ 0x13e14810, 0x21212121, 0x21212121 },
++	{ 0x13e14814, 0xffffffff, 0x02020202 },
++	{ 0x13e14818, 0xffffffff, 0x02020202 },
++	{ 0x13e14834, 0x08080808, 0x08080808 },
++	{ 0x13e14838, 0x08080808, 0x08080808 },
++	{ 0x13e14844, 0xffffffff, 0x02020202 },
++	{ 0x13e14848, 0xffffffff, 0x02020202 },
++	{ 0x13e14c08, 0x08080808, 0x08080808 },
++	{ 0x13e14c0c, 0x08080808, 0x08080808 },
++	{ 0x13e14c10, 0x21212121, 0x21212121 },
++	{ 0x13e14c14, 0x21212121, 0x21212121 },
++	{ 0x13e14c18, 0xffffffff, 0x02020202 },
++	{ 0x13e14c1c, 0xffffffff, 0x02020202 },
++	{ 0x13e14c38, 0x08080808, 0x08080808 },
++	{ 0x13e14c3c, 0x08080808, 0x08080808 },
++	{ 0x13e14c48, 0xffffffff, 0x02020202 },
++	{ 0x13e14c4c, 0xffffffff, 0x02020202 },
++	{ 0x13e1500c, 0x08080808, 0x08080808 },
++	{ 0x13e15010, 0x08080808, 0x08080808 },
++	{ 0x13e15014, 0x84218421, 0x84218421 },
++	{ 0x13e15018, 0x84218421, 0x84218421 },
++	{ 0x13e1501c, 0xffffffff, 0x02020202 },
++	{ 0x13e15020, 0xffffffff, 0x02020202 },
++	{ 0x13e1503c, 0x08080808, 0x08080808 },
++	{ 0x13e15040, 0x08080808, 0x08080808 },
++	{ 0x13e1504c, 0xffffffff, 0x02020202 },
++	{ 0x13e15050, 0xffffffff, 0x02020202 },
++	{ 0x13e15410, 0x08080808, 0x08080808 },
++	{ 0x13e15414, 0x08080808, 0x08080808 },
++	{ 0x13e15418, 0x84218421, 0x84218421 },
++	{ 0x13e1541c, 0x84218421, 0x84218421 },
++	{ 0x13e15420, 0xffffffff, 0x02020202 },
++	{ 0x13e15424, 0xffffffff, 0x02020202 },
++	{ 0x13e15440, 0x08080808, 0x08080808 },
++	{ 0x13e15444, 0x08080808, 0x08080808 },
++	{ 0x13e15450, 0xffffffff, 0x02020202 },
++	{ 0x13e15454, 0xffffffff, 0x02020202 },
++	{ 0x13e15814, 0x08080808, 0x08080808 },
++	{ 0x13e15818, 0x08080808, 0x08080808 },
++	{ 0x13e1581c, 0x85218521, 0x85218521 },
++	{ 0x13e15820, 0x85218521, 0x85218521 },
++	{ 0x13e15824, 0xffffffff, 0x02020202 },
++	{ 0x13e15828, 0xffffffff, 0x02020202 },
++	{ 0x13e15844, 0x08080808, 0x08080808 },
++	{ 0x13e15848, 0x08080808, 0x08080808 },
++	{ 0x13e15854, 0xffffffff, 0x02020202 },
++	{ 0x13e15858, 0xffffffff, 0x02020202 },
++	{ 0x13e15c18, 0x08080808, 0x08080808 },
++	{ 0x13e15c1c, 0x08080808, 0x08080808 },
++	{ 0x13e15c28, 0xffffffff, 0x02020202 },
++	{ 0x13e15c2c, 0xffffffff, 0x02020202 },
++	{ 0x13e15c48, 0x08080808, 0x08080808 },
++	{ 0x13e15c4c, 0x08080808, 0x08080808 },
++	{ 0x13e15c58, 0xffffffff, 0x02020202 },
++	{ 0x13e15c5c, 0xffffffff, 0x02020202 },
++	{ 0x15e00090, 0xffffffff, 0x00000001 },
++	{ 0x15e00400, 0xffffffff, 0x08080808 },
++	{ 0x15e00404, 0xffffffff, 0x08080808 },
++	{ 0x15e00408, 0xffffffff, 0x21212121 },
++	{ 0x15e0040c, 0xffffffff, 0x21212121 },
++	{ 0x15e00410, 0xffffffff, 0x02020202 },
++	{ 0x15e00414, 0xffffffff, 0x02020202 },
++	{ 0x15e00430, 0xffffffff, 0x08080808 },
++	{ 0x15e00434, 0xffffffff, 0x08080808 },
++	{ 0x15e00440, 0xffffffff, 0x02020202 },
++	{ 0x15e00444, 0xffffffff, 0x02020202 },
++	{ 0x15e00800, 0xffffffff, 0x08080808 },
++	{ 0x15e00804, 0xffffffff, 0x08080808 },
++	{ 0x15e00808, 0xffffffff, 0x21212121 },
++	{ 0x15e0080c, 0xffffffff, 0x21212121 },
++	{ 0x15e00810, 0xffffffff, 0x02020202 },
++	{ 0x15e00814, 0xffffffff, 0x02020202 },
++	{ 0x15e00830, 0xffffffff, 0x08080808 },
++	{ 0x15e00834, 0xffffffff, 0x08080808 },
++	{ 0x15e00840, 0xffffffff, 0x02020202 },
++	{ 0x15e00844, 0xffffffff, 0x02020202 },
++	{ 0x15e00c00, 0xffffffff, 0x08080808 },
++	{ 0x15e00c04, 0xffffffff, 0x08080808 },
++	{ 0x15e00c08, 0xffffffff, 0x21212121 },
++	{ 0x15e00c0c, 0xffffffff, 0x21212121 },
++	{ 0x15e00c10, 0xffffffff, 0x02020202 },
++	{ 0x15e00c14, 0xffffffff, 0x02020202 },
++	{ 0x15e00c30, 0xffffffff, 0x08080808 },
++	{ 0x15e00c34, 0xffffffff, 0x08080808 },
++	{ 0x15e00c40, 0xffffffff, 0x02020202 },
++	{ 0x15e00c44, 0xffffffff, 0x02020202 },
++	{ 0x15e01000, 0xffffffff, 0x08080808 },
++	{ 0x15e01004, 0xffffffff, 0x08080808 },
++	{ 0x15e01008, 0xffffffff, 0x84218421 },
++	{ 0x15e0100c, 0xffffffff, 0x84218421 },
++	{ 0x15e01010, 0xffffffff, 0x02020202 },
++	{ 0x15e01014, 0xffffffff, 0x02020202 },
++	{ 0x15e01030, 0xffffffff, 0x08080808 },
++	{ 0x15e01034, 0xffffffff, 0x08080808 },
++	{ 0x15e01040, 0xffffffff, 0x02020202 },
++	{ 0x15e01044, 0xffffffff, 0x02020202 },
++};
++
++/* Written after the links are trained */
++static const struct io_die_reg after_links[] = {
++	{ 0x05000000, 0xffffffff, 0x00000000 },
++	{ 0x05000004, 0xffffffff, 0x00000000 },
++	{ 0x05000400, 0xffffffff, 0x08080808 },
++	{ 0x05000404, 0xffffffff, 0x08080808 },
++	{ 0x05000408, 0xffffffff, 0x21212121 },
++	{ 0x0500040c, 0xffffffff, 0x21212121 },
++	{ 0x05000410, 0xffffffff, 0x02020202 },
++	{ 0x05000414, 0xffffffff, 0x02020202 },
++	{ 0x05000430, 0xffffffff, 0x08080808 },
++	{ 0x05000434, 0xffffffff, 0x08080808 },
++	{ 0x05000440, 0xffffffff, 0x02020202 },
++	{ 0x05000444, 0xffffffff, 0x02020202 },
++	{ 0x05000800, 0xffffffff, 0x08080808 },
++	{ 0x05000804, 0xffffffff, 0x08080808 },
++	{ 0x05000808, 0xffffffff, 0x21212121 },
++	{ 0x0500080c, 0xffffffff, 0x21212121 },
++	{ 0x05000810, 0xffffffff, 0x02020202 },
++	{ 0x05000814, 0xffffffff, 0x02020202 },
++	{ 0x05000830, 0xffffffff, 0x08080808 },
++	{ 0x05000834, 0xffffffff, 0x08080808 },
++	{ 0x05000840, 0xffffffff, 0x02020202 },
++	{ 0x05000844, 0xffffffff, 0x02020202 },
++	{ 0x05000c00, 0xffffffff, 0x08080808 },
++	{ 0x05000c04, 0xffffffff, 0x08080808 },
++	{ 0x05000c08, 0xffffffff, 0x21212121 },
++	{ 0x05000c0c, 0xffffffff, 0x21212121 },
++	{ 0x05000c10, 0xffffffff, 0x02020202 },
++	{ 0x05000c14, 0xffffffff, 0x02020202 },
++	{ 0x05000c30, 0xffffffff, 0x08080808 },
++	{ 0x05000c34, 0xffffffff, 0x08080808 },
++	{ 0x05000c40, 0xffffffff, 0x02020202 },
++	{ 0x05000c44, 0xffffffff, 0x02020202 },
++	{ 0x05001000, 0xffffffff, 0x08080808 },
++	{ 0x05001004, 0xffffffff, 0x08080808 },
++	{ 0x05001008, 0xffffffff, 0x21212121 },
++	{ 0x0500100c, 0xffffffff, 0x21212121 },
++	{ 0x05001010, 0xffffffff, 0x02020202 },
++	{ 0x05001014, 0xffffffff, 0x02020202 },
++	{ 0x05001030, 0xffffffff, 0x08080808 },
++	{ 0x05001034, 0xffffffff, 0x08080808 },
++	{ 0x05001040, 0xffffffff, 0x02020202 },
++	{ 0x05001044, 0xffffffff, 0x02020202 },
++	{ 0x05001400, 0xffffffff, 0x08080808 },
++	{ 0x05001404, 0xffffffff, 0x08080808 },
++	{ 0x05001408, 0xffffffff, 0x21212121 },
++	{ 0x0500140c, 0xffffffff, 0x21212121 },
++	{ 0x05001410, 0xffffffff, 0x02020202 },
++	{ 0x05001414, 0xffffffff, 0x02020202 },
++	{ 0x05001430, 0xffffffff, 0x08080808 },
++	{ 0x05001434, 0xffffffff, 0x08080808 },
++	{ 0x05001440, 0xffffffff, 0x02020202 },
++	{ 0x05001444, 0xffffffff, 0x02020202 },
++	{ 0x14714884, 0xffffffff, 0x00000040 },
++	{ 0x14714c88, 0xffffffff, 0x00000040 },
++	{ 0x1471508c, 0xffffffff, 0x00000040 },
++	{ 0x14715490, 0xffffffff, 0x00000040 },
++	{ 0x14714480, 0xffffffff, 0x00000040 },
++	{ 0x13e10190, 0x00001000, 0x00001000 },
++};
++
++/* Only compared: expected to be right already. The log shows any that are not. */
++static const struct { uint32_t addr, value; } expected[] = {
++	{ 0x01710000, 0x80000000 },
++	{ 0x01710008, 0x00010000 },
++	{ 0x01b10000, 0x80000000 },
++	{ 0x01b11000, 0x80000200 },
++	{ 0x1043101c, 0x27000000 },
++	{ 0x1043a008, 0x00000000 },
++	{ 0x1043a124, 0x04040404 },
++	{ 0x1043a128, 0x04040404 },
++	{ 0x1083101c, 0x28000000 },
++	{ 0x1083121c, 0x48000000 },
++	{ 0x108313e4, 0x00000400 },
++	{ 0x1083141c, 0x68000000 },
++	{ 0x108315e4, 0x00000400 },
++	{ 0x10835034, 0x00010601 },
++	{ 0x10836034, 0x00010601 },
++	{ 0x1083a124, 0x04040404 },
++	{ 0x1083a128, 0x04040404 },
++	{ 0x1084304c, 0x50071458 },
++	{ 0x1084404c, 0xa0cf1458 },
++	{ 0x1084804c, 0xb0021458 },
++	{ 0x1085004c, 0xb0021458 },
++	{ 0x10c3101c, 0x29000000 },
++	{ 0x10c3a124, 0x04040404 },
++	{ 0x10c3a128, 0x04040404 },
++	{ 0x11400158, 0x00000000 },
++	{ 0x1140015c, 0x00000000 },
++	{ 0x11400164, 0x00000000 },
++	{ 0x11480044, 0x0000000f },
++	{ 0x1148018c, 0x00004062 },
++	{ 0x11880044, 0x0000000f },
++	{ 0x1188018c, 0x00004063 },
++	{ 0x13e0004c, 0x00800010 },
++	{ 0x13e102e8, 0xfd000003 },
++	{ 0x13e31004, 0x00040000 },
++	{ 0x13e31404, 0x30840000 },
++	{ 0x13e31804, 0x00040005 },
++	{ 0x13e31c04, 0x00040005 },
++	{ 0x13e32004, 0x00040005 },
++	{ 0x13e32404, 0x00040005 },
++	{ 0x13e32804, 0x00040005 },
++	{ 0x13e32c04, 0x00040005 },
++	{ 0x13e33004, 0x00040000 },
++	{ 0x13e33404, 0x00040005 },
++	{ 0x13e33804, 0x00040005 },
++	{ 0x13e33c04, 0x00040005 },
++	{ 0x13e34004, 0x00040005 },
++	{ 0x13e34404, 0x00040005 },
++	{ 0x13e34804, 0x00040005 },
++	{ 0x13e34c04, 0x00040005 },
++	{ 0x13e35004, 0x00040005 },
++	{ 0x13e35404, 0x00040005 },
++	{ 0x13e38004, 0x00040000 },
++	{ 0x13e39004, 0x00040000 },
++	{ 0x13e39404, 0x00040007 },
++	{ 0x13e39804, 0x00040007 },
++	{ 0x13e3c004, 0x00040000 },
++	{ 0x14201158, 0x00000002 },
++	{ 0x14201200, 0x00000001 },
++	{ 0x14201250, 0x00004949 },
++	{ 0x14a0001c, 0x70021040 },
++	{ 0x14a0009c, 0x00000006 },
++	{ 0x14a000cc, 0x80107f70 },
++	{ 0x14a000d4, 0x00000001 },
++	{ 0x14e0001c, 0x70021040 },
++	{ 0x14e0009c, 0x00000006 },
++	{ 0x14e000cc, 0x80107f70 },
++	{ 0x14e000d4, 0x00000001 },
++	{ 0x1520001c, 0x70021040 },
++	{ 0x1520009c, 0x00000006 },
++	{ 0x152000cc, 0x80107f70 },
++	{ 0x152000d4, 0x00000001 },
++	{ 0x1560001c, 0x70021040 },
++	{ 0x1560009c, 0x00000006 },
++	{ 0x156000cc, 0x80107f70 },
++	{ 0x156000d4, 0x00000001 },
++	{ 0x15a000c0, 0x00000001 },
++	{ 0x15a000d0, 0x00004949 },
++	{ 0x17400004, 0x0001f001 },
++	{ 0x17800004, 0x0001f001 },
++	{ 0x17800018, 0x00000020 },
++};
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
+index 6a23f902..fc2d9937 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
+@@ -1,20 +1,28 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
+ #include <amdblocks/acpi.h>
++#include <amdblocks/acpimmio.h>
+ #include <amdblocks/amd_pci_util.h>
+ #include <amdblocks/gpio.h>
++#include <amdblocks/smbus.h>
++#include <amdblocks/smn.h>
+ #include <bootstate.h>
+ #include <commonlib/helpers.h>
+ #include <console/console.h>
+ #include <cpu/x86/mp.h>
+ #include <device/device.h>
+ #include <device/mmio.h>
++#include <device/pci_def.h>
+ #include <device/pci_ids.h>
+ #include <device/pci_ops.h>
++#include <smbios.h>
+ #include <smp/atomic.h>
++#include <soc/dxio_board.h>
+ #include <types.h>
+ 
+ #include "crumbs.h"
++#include "groups.h"
++#include "promontory.h"
+ 
+ /* No FCH UART or I2C controller is used on this board. */
+ static const struct fch_irq_routing fch_irq_map[] = {
+@@ -87,8 +95,6 @@ static bool device_behind(uint8_t dev, uint8_t fn)
+ 
+ static void record_devices(void *unused)
+ {
+-	struct device *xhci = dev_find_device(PCI_VID_AMD, 0x43ee, NULL);
+-
+ 	crumb_milestone(MS_DEVICES_READY);
+ 	if (device_behind(3, 1))
+ 		crumb_milestone(MS_SLOT_DEVICE);
+@@ -96,9 +102,6 @@ static void record_devices(void *unused)
+ 		crumb_milestone(MS_M2_DEVICE);
+ 	if (device_behind(1, 2))
+ 		crumb_milestone(MS_CHIPSET_DEVICE);
+-	/* Config 0xf0 of the B550 xHCI reads 55aa55aa once its firmware runs. */
+-	if (xhci && pci_read_config32(xhci, 0xf0) == 0x55aa55aa)
+-		crumb_milestone(MS_USB_FIRMWARE);
+ 
+ 	if (mp_run_on_all_cpus_synchronously(count_cpu, NULL) != CB_SUCCESS)
+ 		printk(BIOS_ERR, "Not every CPU thread answered\n");
+@@ -108,6 +111,8 @@ static void record_devices(void *unused)
+ 
+ static void mark(void *milestone)
+ {
++	if ((uintptr_t)milestone == MS_PAYLOAD_START)
++		crumb_lines_end();
+ 	crumb_milestone((uintptr_t)milestone);
+ }
+ 
+@@ -116,3 +121,112 @@ BOOT_STATE_INIT_ENTRY(BS_DEV_INIT, BS_ON_EXIT, record_devices, NULL);
+ BOOT_STATE_INIT_ENTRY(BS_WRITE_TABLES, BS_ON_EXIT, mark, (void *)MS_TABLES_WRITTEN);
+ BOOT_STATE_INIT_ENTRY(BS_PAYLOAD_LOAD, BS_ON_EXIT, mark, (void *)MS_PAYLOAD_LOADED);
+ BOOT_STATE_INIT_ENTRY(BS_PAYLOAD_BOOT, BS_ON_ENTRY, mark, (void *)MS_PAYLOAD_START);
++
++/*
++ * Names of the onboard devices, as F20c gives them. Linux calls the network card eno1
++ * because of its entry, and the user's network settings are bound to that name.
++ */
++static int onboard_devices(struct device *root, int *handle, unsigned long *current)
++{
++	static const struct {
++		uint16_t vendor, device;
++		uint8_t type;
++		const char *name;
++	} onboard[] = {
++		{ PCI_VID_REALTEK, 0x8125, SMBIOS_DEVICE_TYPE_ETHERNET, "RTL8111E Giga LAN" },
++		{ PCI_VID_AMD, 0x1487, SMBIOS_DEVICE_TYPE_SOUND, "Realtek ALC1220" },
++	};
++	int len = 0;
++
++	for (size_t i = 0; i < ARRAY_SIZE(onboard); i++) {
++		const struct device *dev = dev_find_device(onboard[i].vendor, onboard[i].device,
++							   NULL);
++		if (!dev || !dev->enabled)
++			continue;
++		len += smbios_write_type41(current, handle, onboard[i].name, 1, 0,
++					   dev->upstream->secondary,
++					   PCI_SLOT(dev->path.pci.devfn),
++					   PCI_FUNC(dev->path.pci.devfn), onboard[i].type);
++	}
++	return len;
++}
++
++bool mainboard_vendor_links(void)
++{
++	return vendor_group(GROUP_LINK);
++}
++
++#define CHIPSET_PORT_SPEED	0x11440290
++#define  CHIPSET_PORT_FASTER	0x7	/* Gen2, Gen3, Gen4 */
++
++/*
++ * When the link stays at Gen1, the port must not announce more. Linux takes a faster port
++ * with a Gen1 target for a broken link, trains it again and loses everything behind the
++ * chipset (starts 64 to 67).
++ */
++void mainboard_chipset_link_slow(struct device *bridge)
++{
++	const uint32_t speeds = smn_read32(CHIPSET_PORT_SPEED);
++
++	smn_write32(CHIPSET_PORT_SPEED, speeds & ~CHIPSET_PORT_FASTER);
++	printk(BIOS_INFO, "Chipset port: speeds %08x -> %08x, link capabilities %08x\n",
++	       speeds, smn_read32(CHIPSET_PORT_SPEED),
++	       pci_read_config32(bridge, pci_find_capability(bridge, PCI_CAP_ID_PCIE) +
++					 PCI_EXP_LNKCAP));
++}
++
++bool mainboard_chipset_link_rises(void)
++{
++	return vendor_group(GROUP_CHIPSET_SPEED);
++}
++
++/*
++ * F20c uploads the firmware of the chipset's USB controller while the link still runs at
++ * Gen1 and raises the link afterwards.
++ */
++bool mainboard_chipset_link_ready(struct device *bridge)
++{
++	if (!vendor_group(GROUP_CHIPSET_SPEED)) {
++		mainboard_chipset_link_slow(bridge);
++		promontory_early_setup(bridge, false);
++		return false;
++	}
++	promontory_early_setup(bridge, true);
++	return true;
++}
++
++static void mainboard_enable(struct device *dev)
++{
++	dev->ops->get_smbios_data = onboard_devices;
++}
++
++/*
++ * The generic code writes a _ROM method for the graphics card into a device object that the
++ * tables do not declare, so Linux reports an ACPI error. F20c has no such method.
++ */
++static void no_rom_method(void *unused)
++{
++	static struct device_operations ops;
++
++	for (struct device *dev = all_devices; dev; dev = dev->next) {
++		if (dev->path.type != DEVICE_PATH_PCI || !dev->ops ||
++		    dev->class >> 16 != PCI_BASE_CLASS_DISPLAY)
++			continue;
++		ops = *dev->ops;
++		ops.acpi_fill_ssdt = NULL;
++		dev->ops = &ops;
++		return;
++	}
++}
++BOOT_STATE_INIT_ENTRY(BS_WRITE_TABLES, BS_ON_ENTRY, no_rom_method, NULL);
++
++/* The common code leaves the bus at 400 kHz; F20c hands it over at about 100 kHz. */
++static void smbus_vendor_speed(void *unused)
++{
++	smbus_write8(SMBTIMING, 0xb0);
++}
++BOOT_STATE_INIT_ENTRY(BS_POST_DEVICE, BS_ON_EXIT, smbus_vendor_speed, NULL);
++
++struct chip_operations mainboard_ops = {
++	.enable_dev = mainboard_enable,
++};
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/payload.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/payload.c
+new file mode 100644
+index 00000000..921b0ec3
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/payload.c
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * CMOS bank 1 index 0xee holds 'S' to start SeaBIOS (fallback/seabios) instead of the default
++ * UEFI payload. It counts for one boot only, like the switch that started us. The name must not
++ * start with img/: SeaBIOS lists those files as boot devices and would start itself for ever.
++ */
++
++#include <cbfs.h>
++#include <console/console.h>
++#include <program_loading.h>
++
++#include "crumbs.h"
++
++#define PAYLOAD_CHOICE_IDX	0xee
++#define SEABIOS			"fallback/seabios"
++
++int prog_locate_hook(struct prog *prog)
++{
++	if (prog_type(prog) != PROG_PAYLOAD || crumb_read(PAYLOAD_CHOICE_IDX) != 'S')
++		return 0;
++	crumb_write(0, PAYLOAD_CHOICE_IDX);
++	if (!cbfs_file_exists(SEABIOS)) {
++		printk(BIOS_WARNING, "No " SEABIOS " in CBFS, using the default payload\n");
++		return 0;
++	}
++	prog->name = SEABIOS;
++	printk(BIOS_INFO, "Payload: " SEABIOS "\n");
++	return 0;
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/power.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/power.c
+new file mode 100644
+index 00000000..2d85b356
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/power.c
+@@ -0,0 +1,223 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * The CPU's own power management, started as F20c does it. Without it all cores stay at the
++ * 2.2 GHz of the reset. Messages, order and values come from a trace of the complete boot of
++ * F20c in an emulator, compared with the running board. The mechanism of most steps comes from
++ * the MS-7B86 port, which runs them on a 5950X; the values are this board's.
++ */
++
++#include <bootstate.h>
++#include <cbmem.h>
++#include <commonlib/endian.h>
++#include <commonlib/helpers.h>
++#include <console/console.h>
++#include <cpu/amd/cpuid.h>
++#include <cpu/x86/cache.h>
++#include <cpu/x86/mp.h>
++#include <cpu/x86/msr.h>
++#include <device/device.h>
++#include <device/pci.h>
++#include <device/pci_def.h>
++#include <device/pci_ids.h>
++#include <device/pci_ops.h>
++#include <smp/atomic.h>
++#include <string.h>
++#include <types.h>
++
++#include "groups.h"
++#include "smu.h"
++
++/* Message numbers as F20c uses them; names from the debug texts of its drivers. */
++#define SMU_FEATURES		0x03
++#define SMU_TABLE_ADDRESS	0x05
++#define SMU_PM_TABLE_ADDRESS	0x06
++#define SMU_CAC_WEIGHTS		0x09
++#define SMU_DROOP_CALIBRATION	0x0c
++#define SMU_TABLE_IMPORT	0x10
++#define SMU_TDP_TJMAX		0x23
++#define SMU_FEATURES_FCH	0x2c
++#define SMU_IO_CLOCK_LEVEL	0x34
++#define SMU_FLL_CALIBRATION	0x37
++#define SMU_FCH_DONE		0x46
++#define SMU_CHIPSET_PORT	0x49
++
++#define NBIO			3	/* the only one on AM4 */
++
++#define TABLE_CBMEM_ID		0x46545050	/* "PPTF" */
++#define PM_TABLE_CBMEM_ID	0x46544d50	/* "PMTF" */
++#define TABLE_SIZE		0x304
++#define TABLE_APIC_IDS		0x80
++#define TABLE_APIC_SLOTS	256
++
++/*
++ * The power table that F20c builds for this board. The limits are those of the board, in
++ * watts and amperes; the lower ones fused into the CPU still apply. The two full scale
++ * currents belong to the voltage controller. With other values the CPU would misjudge its
++ * own power consumption. The CPU list is what the CPPC service works from.
++ */
++static bool import_power_table(void)
++{
++	uint8_t *table = cbmem_add(TABLE_CBMEM_ID, 4 * KiB);
++	uint8_t *pm_table = cbmem_add(PM_TABLE_CBMEM_ID, 16 * KiB);
++	unsigned int cpus = 0;
++
++	if (!table || !pm_table)
++		return false;
++	memset(table, 0, 4 * KiB);
++	memset(pm_table, 0, 16 * KiB);
++	write_le32(table + 0x14, 720);	/* TDP */
++	write_le32(table + 0x18, 720);	/* PPT */
++	write_le32(table + 0x1c, 420);	/* TDC */
++	write_le32(table + 0x20, 480);	/* EDC */
++	write_le32(table + 0x54, 236);	/* full scale current of the cores */
++	write_le32(table + 0x5c, 89);	/* full scale current of the SoC */
++	table[0x6d] = 1;
++	table[0x6e] = 1;
++	memset(table + TABLE_APIC_IDS, 0xff, 2 * TABLE_APIC_SLOTS);
++	/* In ascending order */
++	for (unsigned int id = 0; id < TABLE_APIC_SLOTS; id++)
++		for (const struct device *d = all_devices; d; d = d->next)
++			if (d->path.type == DEVICE_PATH_APIC && d->enabled &&
++			    d->path.apic.apic_id == id) {
++				write_le16(table + TABLE_APIC_IDS + 2 * cpus++, id);
++				break;
++			}
++	if (!cpus)
++		return false;
++	write_le16(table + 0x7c, cpus);
++	wbinvd();
++
++	return smu(SMU_TABLE_ADDRESS, (uintptr_t)table, NULL) &&
++	       smu(SMU_TABLE_IMPORT, TABLE_SIZE, NULL) &&
++	       smu(SMU_PM_TABLE_ADDRESS, (uintptr_t)pm_table, NULL);
++}
++
++#define CAC_WEIGHTS		23
++#define MSR_CAC_CONTROL		0xc0011074
++#define  CAC_ENABLE		(1ULL << 63)
++#define MSR_CAC_INDEX		0xc0011076
++#define MSR_CAC_DATA		0xc0011077
++
++static uint64_t cac_weights[CAC_WEIGHTS];
++static bool cac_valid;
++static atomic_t cpus_done;
++
++static bool read_cac_weights(void)
++{
++	for (unsigned int i = 0; i < CAC_WEIGHTS; i++) {
++		uint32_t w[2];
++
++		if (!smu(SMU_CAC_WEIGHTS, i, w))
++			return false;
++		cac_weights[i] = w[0] | (uint64_t)w[1] << 32;
++	}
++	return true;
++}
++
++/* Runs on every thread. What AmdCcxZen3Dxe does beyond the table of the SoC code. */
++static void setup_core(void *unused)
++{
++	const unsigned int threads = ((cpuid_ebx(0x8000001e) >> 8) & 0xff) + 1;
++
++	/* One set of energy weights per core: its power estimate depends on them. */
++	if (cac_valid && (cpuid_ebx(1) >> 24) % threads == 0) {
++		const msr_t control = rdmsr(MSR_CAC_CONTROL);
++
++		wrmsr(MSR_CAC_CONTROL, (msr_t){ .raw = 0 });
++		for (unsigned int i = 0; i < CAC_WEIGHTS; i++) {
++			wrmsr(MSR_CAC_INDEX, (msr_t){ .raw = i });
++			wrmsr(MSR_CAC_DATA, (msr_t){ .raw = cac_weights[i] });
++		}
++		wrmsr(MSR_CAC_CONTROL, (msr_t){ .raw = control.raw | CAC_ENABLE });
++	}
++	msr_set(0xc00110df, 1ULL << 36);	/* CPUID reports FSRM */
++	msr_set(0xc0011002, BIT(9));		/* CPUID reports ERMS */
++	msr_unset(0xc0011000, BIT(15));
++	wrmsr(0xc0010074, (msr_t){ .raw = 0x289 });	/* CPU watchdog */
++	atomic_inc(&cpus_done);
++}
++
++/*
++ * Tuning of one 5950X, off by default: power limits in milliwatts and milliamperes, and one
++ * Curve Optimizer offset per core. Offsets that one CPU takes can crash another one of the
++ * same model.
++ */
++#define RSMU_SET_PPT		0x53
++#define RSMU_SET_TDC		0x54
++#define RSMU_SET_EDC		0x55
++#define SMU_SET_OFFSET		0x35
++#define SMU_GET_OFFSET		0x48
++#define CORES			16
++#define CORES_PER_CCD		8
++
++static void apply_tuning(void)
++{
++	unsigned int limits = 0, offsets = 0;
++
++	limits += rsmu(RSMU_SET_PPT, 720 * 1000);
++	limits += rsmu(RSMU_SET_TDC, 420 * 1000);
++	limits += rsmu(RSMU_SET_EDC, 215 * 1000);
++	for (unsigned int core = 0; core < CORES; core++) {
++		const int offset = core ? -25 : -15;
++		const uint32_t which = (core / CORES_PER_CCD) << 28 | (core % CORES_PER_CCD) << 20;
++		uint32_t now[2] = { 0 };
++
++		if (smu(SMU_SET_OFFSET, which | (offset & 0xffff), NULL) &&
++		    smu(SMU_GET_OFFSET, which, now) && (int16_t)now[0] == offset)
++			offsets++;
++	}
++	printk(limits == 3 && offsets == CORES ? BIOS_INFO : BIOS_ERR,
++	       "Power: CPU tuning, %u of 3 limits, %u of %u offsets\n", limits, offsets,
++	       CORES);
++}
++
++/* The vendor raises the I/O clock only for a card that runs at Gen4 x16. */
++static bool gen4_x16_card(void)
++{
++	const struct device *slot = pcidev_on_root(3, 1);
++	const unsigned int cap = slot ? pci_find_capability(slot, PCI_CAP_ID_PCIE) : 0;
++
++	return cap && (pci_read_config16(slot, cap + PCI_EXP_LNKSTA) & 0x3ff) == 0x104;
++}
++
++static void start_power_management(void *unused)
++{
++	if (!vendor_group(GROUP_POWER))
++		return;
++	if (cpuid_eax(1) != 0x00a20f12) {
++		printk(BIOS_WARNING, "Power: other CPU than a 5950X (B2), CPU part skipped\n");
++		return;
++	}
++
++	smu(SMU_TDP_TJMAX, 0, NULL);
++	if (!import_power_table()) {
++		/* Without its limits, leave the management as it is after reset. */
++		printk(BIOS_ERR, "Power: power table refused, power management not started\n");
++		return;
++	}
++	smu(SMU_TDP_TJMAX, 0, NULL);
++	smu(SMU_CHIPSET_PORT, NBIO << 16, NULL);	/* PCIe core 0, port 0 */
++
++	cac_valid = read_cac_weights();
++	if (mp_run_on_all_cpus_synchronously(setup_core, NULL) != CB_SUCCESS)
++		printk(BIOS_ERR, "Power: core setup incomplete\n");
++
++	/* Feature 17 (deepest package sleep) only after the calibration */
++	smu(SMU_FEATURES, 0x0158e7ff, NULL);
++	smu(SMU_DROOP_CALIBRATION, 0x77, NULL);
++	smu(SMU_FLL_CALIBRATION, 0, NULL);
++	smu(SMU_FEATURES, 0x00020000, NULL);
++	if (gen4_x16_card())
++		smu(SMU_IO_CLOCK_LEVEL, NBIO << 16 | 0xffff, NULL);
++	smu(SMU_FEATURES_FCH, 0xfefefefe, NULL);
++	smu(SMU_FCH_DONE, 0x101, NULL);
++	if (CONFIG(B550_CPU_TUNING))
++		apply_tuning();
++	printk(BIOS_INFO, "Power: power management started, %d threads set up, weights %s, "
++	       "Gen4 x16 card %s, CPUID 7 %08x/%08x\n", atomic_read(&cpus_done),
++	       cac_valid ? "loaded" : "MISSING", gen4_x16_card() ? "yes" : "no",
++	       cpuid_ext(7, 0).ebx, cpuid_ext(7, 0).edx);
++}
++/* After the SoC's core table (BS_DEV_INIT exit), before CPPC (BS_POST_DEVICE exit) */
++BOOT_STATE_INIT_ENTRY(BS_POST_DEVICE, BS_ON_ENTRY, start_power_management, NULL);
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/promontory.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/promontory.c
+index 5951ddc3..326547eb 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/promontory.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/promontory.c
+@@ -24,6 +24,9 @@
+ #include <timer.h>
+ #include <types.h>
+ 
++#include "crumbs.h"
++#include "promontory.h"
++
+ #define PT_FW_FLASH		((const uint8_t *)0xffa01000)
+ #define PT_FW_HDR		0xc
+ #define PT_FW_SIZE		0x1c000
+@@ -41,11 +44,26 @@
+ #define PT_WIN_STATUS		0x3009
+ #define PT_FW_DATA		0x3010
+ 
++/* USB port settings of the vendor firmware on this board, as its setup data has them */
++#define PT_CLOCK_SETUP		BIT(4)	/* c51c: the firmware programs its clock block 8500-8506 */
++#define PT_PORT_MAP_LO		0xff	/* c51e, c51f: ten ports */
++#define PT_PORT_MAP_HI		0x03
++
++#define PT_READY_TIMEOUT_MS	1000
++#define PT_LINK_SAVING		0x0103	/* ASPM L0s and L1, clock power management */
++
+ #define XHCI_USBCMD		0x20	/* CAPLENGTH is 0x20 on this controller */
+ #define XHCI_USBCMD_HCRST	BIT(1)
++#define XHCI_USBSTS		0x24
++#define XHCI_USBSTS_CNR		BIT(11)
+ 
+ #define PT_TIMEOUT_US		100000
+ 
++static const unsigned short promontory_xhci_ids[] = {
++	0x43ee,	/* B550 */
++	0
++};
++
+ static bool wait_byte(uintptr_t addr, uint8_t value, bool equal)
+ {
+ 	struct stopwatch sw;
+@@ -169,10 +187,13 @@ static bool window_unlock(uintptr_t mmio, uint16_t addr)
+ 	       window_write(mmio, addr + 2, 0x34) && window_write(mmio, addr + 3, 0x12);
+ }
+ 
+-/* Stock reads c51c back with bit 0 set only on family 17h models 00h, 10h and 11h. */
++/*
++ * Bit 0 of c51c is only for family 17h models 00h, 10h and 11h. The other values are the ones
++ * F20c writes on this board (recorded in the emulator with the board's own setup data).
++ */
+ static const char *port_setup(uintptr_t mmio)
+ {
+-	int value;
++	int value, map_hi;
+ 
+ 	/* All USB ports enabled, the AMD default for this chipset family. */
+ 	if (!window_unlock(mmio, 0xa520) || !window_write(mmio, 0xb522, 0xfe) ||
+@@ -181,10 +202,15 @@ static const char *port_setup(uintptr_t mmio)
+ 	if (!window_unlock(mmio, 0xa51c))
+ 		return "c51c unlock";
+ 	value = window_peek(mmio, 0xc51c);
+-	if (value < 0 || !window_write(mmio, 0xc51c, value & 0xfe))
++	if (value < 0 ||
++	    !window_write(mmio, 0xc51c, (value & ~BIT(0)) | PT_CLOCK_SETUP))
+ 		return "c51c";
+-	if (!window_unlock(mmio, 0xa520) || !window_write(mmio, 0xc51e, 0))
++	if (!window_unlock(mmio, 0xa520) || !window_write(mmio, 0xc51e, PT_PORT_MAP_LO))
+ 		return "c51e";
++	map_hi = window_peek(mmio, 0xc51f);
++	if (map_hi < 0 || !window_write(mmio, 0xc51f, map_hi | PT_PORT_MAP_HI))
++		return "c51f";
++	printk(BIOS_INFO, "Promontory xHCI: c51c was %02x, c51f was %02x\n", value, map_hi);
+ 	value = window_peek(mmio, 0x0151);
+ 	if (value < 0 || (!(value & 4) && !window_write(mmio, 0x0151, value | 4)))
+ 		return "0151";
+@@ -239,10 +265,76 @@ static const char *upload_firmware(struct device *dev, uintptr_t mmio, const uin
+ 	return NULL;
+ }
+ 
++/*
++ * Stock keeps link power saving off on both ends during the upload. The root port is entry 0,
++ * the chipset's USB, SATA and bridge functions are 1-3.
++ */
++static void link_saving(const struct device *xhci, uint16_t saved[4], bool restore)
++{
++	struct device function = { .upstream = xhci->upstream, .enabled = 1 };
++
++	function.path.type = DEVICE_PATH_PCI;
++	for (unsigned int i = 0; i < 4; i++) {
++		/* Off: the device end first. On: the root port first. */
++		const unsigned int n = restore ? i : 3 - i;
++		const struct device *dev = xhci->upstream->dev;
++
++		if (n) {
++			function.path.pci.devfn = PCI_DEVFN(0, n - 1);
++			dev = &function;
++		}
++		const uint16_t cap = pci_find_capability(dev, PCI_CAP_ID_PCIE);
++		if (!cap)
++			continue;
++		if (!restore)
++			saved[n] = pci_read_config16(dev, cap + PCI_EXP_LNKCTL);
++		pci_write_config16(dev, cap + PCI_EXP_LNKCTL,
++				   restore ? saved[n] : saved[n] & ~PT_LINK_SAVING);
++	}
++}
++
++/*
++ * The upload ends with the controller ready (USBSTS bit 11 clear). Config 0xf0 is no sign of
++ * success: on the board it stayed 0 while the firmware's own marks (2837, 8042) showed that it
++ * runs, and it reads 55aa55aa under the vendor firmware, where a driver has started the
++ * controller.
++ */
++static bool controller_ready(uintptr_t mmio)
++{
++	static const uint16_t regs[] = { 0x2837, 0x5087, 0x5040, 0x5041, 0x8042, 0x8046, 0x8048,
++					 0xc51c, 0xc51d, 0xc51e, 0xc51f, 0x0151, 0x041a, 0x041b };
++	struct stopwatch sw;
++
++	stopwatch_init_msecs_expire(&sw, PT_READY_TIMEOUT_MS);
++	while (read32p(mmio + XHCI_USBSTS) & XHCI_USBSTS_CNR && !stopwatch_expired(&sw))
++		udelay(200);
++	printk(BIOS_INFO, "Promontory xHCI: USBCMD %08x USBSTS %08x after %lld us, state",
++	       read32p(mmio + XHCI_USBCMD), read32p(mmio + XHCI_USBSTS),
++	       stopwatch_duration_usecs(&sw));
++	for (size_t i = 0; i < ARRAY_SIZE(regs); i++)
++		printk(BIOS_INFO, " %04x=%02x", regs[i], window_peek(mmio, regs[i]) & 0xff);
++	printk(BIOS_INFO, "\n");
++	return !(read32p(mmio + XHCI_USBSTS) & XHCI_USBSTS_CNR);
++}
++
++static const char *start_firmware(struct device *dev, uintptr_t mmio, const uint8_t *fw)
++{
++	const char *failed = port_setup(mmio);
++
++	if (!failed)
++		failed = upload_firmware(dev, mmio, fw);
++	if (!failed && !controller_ready(mmio))
++		failed = "start of the firmware";
++	return failed;
++}
++
+ static void promontory_xhci_init(struct device *dev)
+ {
+ 	const uint32_t running = pci_read_config32(dev, PT_CFG_FW_RUNNING);
+-	if (running == PT_FW_RUNNING) {
++	static bool uploaded;
++
++	/* The fast image uploads before the enumeration. The firmware outlives what follows. */
++	if (running == PT_FW_RUNNING || uploaded) {
+ 		printk(BIOS_INFO, "Promontory xHCI: %s firmware already running\n",
+ 		       dev_path(dev));
+ 		return;
+@@ -262,19 +354,236 @@ static void promontory_xhci_init(struct device *dev)
+ 	       dev_path(dev), (unsigned long)mmio, running);
+ 
+ 	struct stopwatch sw;
++	uint16_t saved[4] = { 0 };
+ 	stopwatch_init(&sw);
+-	const char *failed = port_setup(mmio);
+-	if (!failed)
+-		failed = upload_firmware(dev, mmio, fw);
++	link_saving(dev, saved, false);
++	const char *failed = start_firmware(dev, mmio, fw);
++	link_saving(dev, saved, true);
++	printk(BIOS_INFO, "Promontory xHCI: link control %04x %04x %04x %04x\n",
++	       saved[0], saved[1], saved[2], saved[3]);
+ 	if (failed) {
+ 		pci_write_config8(dev, PT_CFG_UPLOAD, 0);
+ 		printk(BIOS_ERR, "Promontory xHCI: upload failed at %s after %lld us\n",
+ 		       failed, stopwatch_duration_usecs(&sw));
+ 		return;
+ 	}
+-	printk(BIOS_INFO, "Promontory xHCI: upload done in %lld us, 0xf0 %08x, USBCMD %08x\n",
++	uploaded = true;
++	crumb_milestone(MS_USB_FIRMWARE);
++	printk(BIOS_INFO, "Promontory xHCI: done in %lld us, 0xf0 %08x, USBCMD %08x USBSTS %08x\n",
+ 	       stopwatch_duration_usecs(&sw), pci_read_config32(dev, PT_CFG_FW_RUNNING),
+-	       read32p(mmio + XHCI_USBCMD));
++	       read32p(mmio + XHCI_USBCMD), read32p(mmio + XHCI_USBSTS));
++}
++
++/*
++ * What F20c sets in the chipset after the upload (FchPromontoryPlusCbsPei 09c94f3f, 09c94abd), as
++ * it leaves it on this board. All of it survives a restart, so only a cold start shows that it is
++ * missing: unused ports appear and move every bus number behind them (2026-12-22, start 36).
++ */
++static const struct { uint16_t reg; uint8_t value; } signal_levels[] = {
++	{ 0x006d, 0x7f }, { 0x8515, 0x30 }, { 0x0030, 0x21 }, { 0x0031, 0x1b }, { 0x0032, 0x01 }, { 0x0033, 0x02 },
++	{ 0x0050, 0x21 }, { 0x0051, 0x1b }, { 0x0052, 0x42 }, { 0x0053, 0x11 }, { 0x0058, 0x21 }, { 0x0059, 0x1b },
++	{ 0x005a, 0x62 }, { 0x005b, 0x10 }, { 0x0830, 0x21 }, { 0x0831, 0x1b }, { 0x0832, 0x08 }, { 0x0833, 0x33 },
++	{ 0x0930, 0x21 }, { 0x0931, 0x1b }, { 0x0932, 0x08 }, { 0x0933, 0x33 }, { 0x0a30, 0x21 }, { 0x0a31, 0x1b },
++	{ 0x0a32, 0x08 }, { 0x0a33, 0x33 }, { 0x0b30, 0x21 }, { 0x0b31, 0x1b }, { 0x0b32, 0x08 }, { 0x0b33, 0x33 },
++	{ 0x1030, 0x21 }, { 0x1031, 0x1b }, { 0x1032, 0x08 }, { 0x1033, 0x33 }, { 0x1130, 0x21 }, { 0x1131, 0x1b },
++	{ 0x1132, 0x08 }, { 0x1133, 0x33 }, { 0x1230, 0x21 }, { 0x1231, 0x1b }, { 0x1232, 0x08 }, { 0x1233, 0x33 },
++	{ 0x1330, 0x21 }, { 0x1331, 0x1b }, { 0x1332, 0x08 }, { 0x1333, 0x33 }, { 0x1830, 0x21 }, { 0x1831, 0x1b },
++	{ 0x1832, 0x08 }, { 0x1833, 0x33 }, { 0x1930, 0x21 }, { 0x1931, 0x1b }, { 0x1932, 0x08 }, { 0x1933, 0x33 },
++	{ 0x9450, 0xf4 }, { 0x9459, 0x15 }, { 0x9460, 0xf9 }, { 0x9469, 0x13 }, { 0xa450, 0xf4 }, { 0xa459, 0x15 },
++	{ 0xa460, 0xf9 }, { 0xa469, 0x13 }, { 0xb450, 0xf4 }, { 0xb459, 0x15 }, { 0xb490, 0xf4 }, { 0xb499, 0x15 },
++	{ 0xa58c, 0x1f }, { 0xa598, 0x3d }, { 0xa599, 0xd6 }, { 0xa59a, 0x63 }, { 0xb58c, 0x1f }, { 0xb598, 0x3d },
++	{ 0xb599, 0xd6 }, { 0xb59a, 0x63 }, { 0xc58c, 0x1f }, { 0xc598, 0x3d }, { 0xc599, 0xd6 }, { 0xc59a, 0x63 },
++};
++/* 2f22-2f25 of eight units, 2efe selects the unit */
++#define PT_UNIT_SELECT		0x2efe
++#define PT_UNIT_LEVELS		0x2f22
++static const uint8_t unit_levels[][4] = {
++	{ 0x00, 0x24, 0x38, 0x06 },
++	{ 0x00, 0x24, 0x38, 0x06 },
++	{ 0x00, 0x24, 0x38, 0x06 },
++	{ 0x00, 0x24, 0x38, 0x06 },
++	{ 0x00, 0x44, 0xc8, 0x06 },
++	{ 0x00, 0x44, 0xc8, 0x06 },
++	{ 0x00, 0x00, 0x00, 0x00 },
++	{ 0x00, 0x00, 0x00, 0x00 },
++};
++
++#define PT_PORTS		10
++#define PT_PORT_ID		0x43ea1022
++#define PT_PORT_LINK_STATUS	0x92
++#define  PT_PORT_LINK_ACTIVE	BIT(13)
++#define PT_PORT_SLOT_CAP	0x94
++#define PT_PORT_SLOT_STATUS	0x9a
++#define  PT_PORT_KEEP		BIT(6)	/* hot plug possible, or a device is present */
++#define PT_PORTS_OFF_LO		0x041a
++#define PT_PORTS_OFF_HI		0x041b
++
++static bool set_level(uintptr_t mmio, uint16_t reg, uint8_t value, unsigned int *changed)
++{
++	const int old = window_peek(mmio, reg);
++
++	if (old < 0)
++		return false;
++	if (old == value)
++		return true;
++	(*changed)++;
++	return window_write(mmio, reg, value);
++}
++
++static void set_signal_levels(uintptr_t mmio)
++{
++	unsigned int changed = 0;
++	bool ok = true;
++
++	for (size_t i = 0; ok && i < ARRAY_SIZE(signal_levels); i++)
++		ok = set_level(mmio, signal_levels[i].reg, signal_levels[i].value, &changed);
++	for (size_t unit = 0; ok && unit < ARRAY_SIZE(unit_levels); unit++) {
++		ok = window_write(mmio, PT_UNIT_SELECT, unit);
++		for (size_t i = 0; ok && i < ARRAY_SIZE(unit_levels[0]); i++)
++			ok = set_level(mmio, PT_UNIT_LEVELS + i, unit_levels[unit][i], &changed);
++	}
++	printk(BIOS_INFO, "Chipset: %u signal levels changed%s\n", changed,
++	       ok ? "" : ", STOPPED: the window does not answer");
++}
++
++/*
++ * F20c looks much later and at the "present" bit only. This early in a cold start an empty port also
++ * counts there (2026-12-22, starts 43 and 46, port 2), and F20c switches it off through a table of
++ * the ports in use. A real device gets an active link.
++ */
++static uint16_t used_ports(unsigned int bus, uint16_t *linked)
++{
++	uint16_t used = 0;
++
++	*linked = 0;
++
++	for (unsigned int i = 0; i < PT_PORTS; i++) {
++		const pci_devfn_t port = PCI_DEV(bus, i, 0);
++
++		if (pci_s_read_config32(port, PCI_VENDOR_ID) == PT_PORT_ID &&
++		    (pci_s_read_config8(port, PT_PORT_SLOT_CAP) |
++		     pci_s_read_config8(port, PT_PORT_SLOT_STATUS)) & PT_PORT_KEEP) {
++			used |= BIT(i);
++			if (pci_s_read_config16(port, PT_PORT_LINK_STATUS) & PT_PORT_LINK_ACTIVE)
++				*linked |= BIT(i);
++		}
++	}
++	return used;
++}
++
++/* Switch off the chipset's PCIe ports without a device, as F20c does. The bus must be routed. */
++static void switch_ports(uintptr_t mmio, unsigned int bus)
++{
++	struct stopwatch sw;
++	uint16_t present = 0, used = 0;
++	unsigned int same = 0;
++
++	/* Done when all reported devices have a link and the answer has stayed the same for 50 ms. */
++	stopwatch_init_msecs_expire(&sw, 1000);
++	while (!stopwatch_expired(&sw) && (same < 5 || !used || used != present)) {
++		uint16_t linked;
++		const uint16_t now = used_ports(bus, &linked);
++
++		same = now == present && linked == used ? same + 1 : 0;
++		present = now;
++		used = linked;
++		mdelay(10);
++	}
++	for (unsigned int i = 0; i < PT_PORTS; i++) {
++		const pci_devfn_t port = PCI_DEV(bus, i, 0);
++
++		if (pci_s_read_config32(port, PCI_VENDOR_ID) == PT_PORT_ID)
++			printk(BIOS_INFO, "Chipset: port %u link %08x slot %08x status %08x\n", i,
++			       pci_s_read_config32(port, 0x90),
++			       pci_s_read_config32(port, PT_PORT_SLOT_CAP),
++			       pci_s_read_config32(port, 0x98));
++	}
++	if (!used)
++		used = present;
++	if (used != present)
++		printk(BIOS_NOTICE, "Chipset: ports %03x report a device without a link\n", present & ~used);
++	const uint16_t off = ~used & (BIT(PT_PORTS) - 1);
++	const int lo = window_peek(mmio, PT_PORTS_OFF_LO), hi = window_peek(mmio, PT_PORTS_OFF_HI);
++	const int enable = window_peek(mmio, 0x0151);
++
++	if (!used || lo < 0 || hi < 0 || enable < 0) {
++		printk(BIOS_WARNING, "Chipset: no port in use, the port switches stay\n");
++		return;
++	}
++	const bool ok = window_write(mmio, 0x0151, enable | 4) &&
++			window_write(mmio, PT_PORTS_OFF_LO, off & 0xff) &&
++			window_write(mmio, PT_PORTS_OFF_HI, off >> 8);
++	printk(BIOS_INFO, "Chipset: ports in use %03x after %lld ms, switched off %02x%02x -> %03x%s\n",
++	       used, stopwatch_duration_msecs(&sw), hi, lo, off, ok ? "" : " FAILED");
++}
++
++/* F20c: AmdCpmGppHotplugPei maps the controller at the same address. */
++#define EARLY_BUS		1
++#define EARLY_PORT_BUS		2	/* the chipset's own PCIe ports */
++#define EARLY_BAR		0xfd300000
++
++/* CPU and chipset use the same reference clock. F20c says so to both ends before the upload. */
++static void common_clock(struct device *bridge)
++{
++	const unsigned int port = pci_find_capability(bridge, PCI_CAP_ID_PCIE) + PCI_EXP_LNKCTL;
++
++	pci_write_config16(bridge, port, pci_read_config16(bridge, port) | PCI_EXP_LNKCTL_CCC);
++	for (unsigned int fn = 0; fn < 3; fn++) {
++		const pci_devfn_t dev = PCI_DEV(EARLY_BUS, 0, fn);
++		const unsigned int cap = pci_s_find_capability(dev, PCI_CAP_ID_PCIE);
++
++		if (cap)
++			pci_s_write_config16(dev, cap + PCI_EXP_LNKCTL,
++					     pci_s_read_config16(dev, cap + PCI_EXP_LNKCTL) |
++					     PCI_EXP_LNKCTL_CCC);
++	}
++}
++
++void promontory_early_setup(struct device *bridge, bool upload)
++{
++	struct bus bus = { .dev = bridge, .secondary = EARLY_BUS, .subordinate = EARLY_PORT_BUS };
++	struct resource bar = { .base = EARLY_BAR, .size = 32 * KiB,
++				.index = PCI_BASE_ADDRESS_0,
++				.flags = IORESOURCE_MEM | IORESOURCE_ASSIGNED };
++	struct device xhci = { .upstream = &bus, .enabled = 1, .resource_list = &bar };
++	xhci.path.type = DEVICE_PATH_PCI;
++
++	const uint32_t buses = pci_read_config32(bridge, PCI_PRIMARY_BUS);
++	const uint32_t window = pci_read_config32(bridge, PCI_MEMORY_BASE);
++	const uint16_t command = pci_read_config16(bridge, PCI_COMMAND);
++
++	pci_write_config32(bridge, PCI_PRIMARY_BUS,
++			   (buses & 0xff000000) | EARLY_PORT_BUS << 16 | EARLY_BUS << 8);
++	if (pci_read_config32(&xhci, PCI_VENDOR_ID) ==
++	    ((uint32_t)promontory_xhci_ids[0] << 16 | PCI_VID_AMD)) {
++		pci_write_config32(bridge, PCI_MEMORY_BASE,
++				   (EARLY_BAR >> 16) << 16 | EARLY_BAR >> 16);
++		pci_write_config32(&xhci, PCI_BASE_ADDRESS_0, EARLY_BAR);
++		pci_write_config32(&xhci, PCI_BASE_ADDRESS_1, 0);
++		pci_write_config16(bridge, PCI_COMMAND,
++				   command | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
++		if (upload) {
++			common_clock(bridge);
++			promontory_xhci_init(&xhci);
++		}
++		pci_write_config16(&xhci, PCI_COMMAND, PCI_COMMAND_MEMORY);
++
++		const pci_devfn_t hub = PCI_DEV(EARLY_BUS, 0, 2);
++		const uint32_t hub_buses = pci_s_read_config32(hub, PCI_PRIMARY_BUS);
++
++		pci_s_write_config32(hub, PCI_PRIMARY_BUS, (hub_buses & 0xff000000) |
++				     EARLY_PORT_BUS << 16 | EARLY_PORT_BUS << 8 | EARLY_BUS);
++		switch_ports(EARLY_BAR, EARLY_PORT_BUS);
++		pci_s_write_config32(hub, PCI_PRIMARY_BUS, hub_buses);
++		set_signal_levels(EARLY_BAR);
++		pci_write_config16(&xhci, PCI_COMMAND, 0);
++		pci_write_config32(&xhci, PCI_BASE_ADDRESS_0, 0);
++	} else {
++		printk(BIOS_WARNING, "Promontory xHCI: not found before the enumeration\n");
++	}
++	pci_write_config16(bridge, PCI_COMMAND, command);
++	pci_write_config32(bridge, PCI_MEMORY_BASE, window);
++	pci_write_config32(bridge, PCI_PRIMARY_BUS, buses);
+ }
+ 
+ static struct device_operations promontory_xhci_ops = {
+@@ -285,11 +594,6 @@ static struct device_operations promontory_xhci_ops = {
+ 	.ops_pci		= &pci_dev_ops_pci,
+ };
+ 
+-static const unsigned short promontory_xhci_ids[] = {
+-	0x43ee,	/* B550 */
+-	0
+-};
+-
+ static const struct pci_driver promontory_xhci __pci_driver = {
+ 	.ops		= &promontory_xhci_ops,
+ 	.vendor		= PCI_VID_AMD,
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/promontory.h b/src/mainboard/gigabyte/b550_aorus_elite_v2/promontory.h
+new file mode 100644
+index 00000000..7d965fc6
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/promontory.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef B550_PROMONTORY_H
++#define B550_PROMONTORY_H
++
++#include <types.h>
++
++struct device;
++
++/*
++ * Before the PCI enumeration, through temporary addresses: upload the USB firmware if wanted, switch
++ * off ports without a device, set the signal levels.
++ */
++void promontory_early_setup(struct device *bridge, bool upload);
++
++#endif
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/ram.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/ram.c
+new file mode 100644
+index 00000000..33a47d72
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/ram.c
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * Reports the memory settings this boot runs with. Nothing here changes them.
++ *
++ * XMP needs no code in coreboot on this board. AMD's ABL runs before the first x86 instruction
++ * and does all of it (read from the Vermeer ABL in Gigabyte's F20c image):
++ *  - It takes speed and timings from the APCB in flash that the stock setup wrote (BIOS
++ *    directory entry 0x60), as long as CMOS bank 1 bytes 6 and 7 hold 5a a5.
++ *  - With the Overclock token (593292be) set it copies CMOS byte 4 to register 1 of the
++ *    NCT3933 at SMBus address 0x2a before it trains the DRAM. This is APCB type 0x33,
++ *    "01 01 01 72 73 04 .. 00 2a 01 01 01". The register offsets the DRAM regulator.
++ *  - CMOS byte 5 counts failed trainings. At 3 (token e5325c7b) ABL clears bytes 6 and 7 and
++ *    resets, and without them it uses the default settings.
++ * Gigabyte's GenericComponentPei stores every value it writes to that register in CMOS byte 4
++ * and clears byte 5. With this board's 1.35 V XMP profile the value is 0x0f.
++ *
++ * So those bytes must be left alone, by coreboot and by everything it starts.
++ */
++
++#include <amdblocks/acpimmio.h>
++#include <amdblocks/smn.h>
++#include <bootstate.h>
++#include <console/console.h>
++#include <device/smbus_host.h>
++#include <types.h>
++
++#include "crumbs.h"
++
++#define CMOS_DRAM_VOLTAGE	0x04
++#define CMOS_ABL_FAILS		0x05
++#define CMOS_ABL_MARK0		0x06	/* 0x5a */
++#define CMOS_ABL_MARK1		0x07	/* 0xa5 */
++
++#define NCT3933_ADDR		0x15	/* 0x2a with the direction bit, as ABL and F20c write it */
++#define NCT3933_OUT1		0x01
++
++#define UMC_DRAM_CONFIG(ch)	(0x50200 + (ch) * 0x100000)
++#define UMC_RATIO_MASK		0x7f
++#define RATIO_DDR4_2666		0x28
++
++static void report_ram(void *unused)
++{
++	const unsigned int a = smn_read32(UMC_DRAM_CONFIG(0)) & UMC_RATIO_MASK;
++	const unsigned int b = smn_read32(UMC_DRAM_CONFIG(1)) & UMC_RATIO_MASK;
++	const uint8_t wanted = crumb_read(CMOS_DRAM_VOLTAGE);
++	const bool stored = crumb_read(CMOS_ABL_MARK0) == 0x5a &&
++			    crumb_read(CMOS_ABL_MARK1) == 0xa5;
++	const int step = do_smbus_read_byte((uintptr_t)acpimmio_smbus, NCT3933_ADDR,
++					    NCT3933_OUT1);
++
++	printk(BIOS_INFO, "RAM: DDR4-%u/%u, %s settings, CMOS voltage %02x, failed trainings %u\n",
++	       a * 200 / 3, b * 200 / 3, stored ? "stored" : "default", wanted,
++	       crumb_read(CMOS_ABL_FAILS));
++	if (step < 0) {
++		printk(BIOS_WARNING, "RAM: voltage chip does not answer (%d)\n", step);
++		return;
++	}
++	printk(BIOS_INFO, "RAM: voltage register %02x\n", step);
++	if (stored && step != wanted)
++		printk(BIOS_WARNING, "RAM: voltage register does not match CMOS\n");
++	if (a > RATIO_DDR4_2666 && !step)
++		printk(BIOS_WARNING, "RAM: fast settings at the default voltage\n");
++}
++BOOT_STATE_INIT_ENTRY(BS_WRITE_TABLES, BS_ON_ENTRY, report_ram, NULL);
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/smihandler.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/smihandler.c
+new file mode 100644
+index 00000000..1ca9b4fd
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/smihandler.c
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <amdblocks/acpi.h>
++#include <amdblocks/smm.h>
++#include <cpu/amd/amd64_save_state.h>
++#include <cpu/x86/smm.h>
++#include <types.h>
++
++/*
++ * The stock firmware tells programs which sensors the board has: 64 in AL and the request in AH go
++ * to the SMI command port, the answer is in RBX and RAX is zero. Linux's it87 driver asks for both
++ * numbers when the board vendor is Gigabyte. The answers are those of F20c on this board.
++ */
++#define APM_CNT_BOARD_ID	0x64
++
++static const struct { uint16_t request; uint32_t id; } board_ids[] = {
++	{ 0xb364, 0x60050607 },		/* fans, temperatures, voltages */
++	{ 0xb464, 0x0170005f },		/* lights */
++};
++
++/* bits in smm_io_trap_offset */
++#define IO_TRAP_READ		BIT(0)
++#define IO_TRAP_VALID		BIT(1)
++#define IO_TRAP_PORT(x)		((uint16_t)((x) >> 16))
++
++int mainboard_smi_apmc(u8 cmd)
++{
++	if (cmd != APM_CNT_BOARD_ID)
++		return 0;
++
++	/* the thread that wrote to the port */
++	for (unsigned int core = 0; core < CONFIG_MAX_CPUS; core++) {
++		amd64_smm_state_save_area_t *state = smm_get_save_state(core);
++
++		if (!state)
++			continue;
++		if (!(state->smm_io_trap_offset & IO_TRAP_VALID) ||
++		    state->smm_io_trap_offset & IO_TRAP_READ ||
++		    IO_TRAP_PORT(state->smm_io_trap_offset) != pm_acpi_smi_cmd_port())
++			continue;
++		for (size_t i = 0; i < ARRAY_SIZE(board_ids); i++) {
++			if ((uint16_t)state->rax != board_ids[i].request)
++				continue;
++			state->rbx = board_ids[i].id;
++			state->rax = 0;
++			return 1;
++		}
++	}
++	return 0;
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/smu.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/smu.c
+new file mode 100644
+index 00000000..44362f29
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/smu.c
+@@ -0,0 +1,128 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/* Messages to the system management unit, and the USB signal settings F20c sends it. */
++
++#include <amdblocks/smn.h>
++#include <amdblocks/smu.h>
++#include <bootstate.h>
++#include <commonlib/helpers.h>
++#include <console/console.h>
++#include <soc/smu.h>
++#include <string.h>
++#include <timer.h>
++#include <types.h>
++
++#include "groups.h"
++#include "smu.h"
++
++/* Message numbers as F20c uses them */
++#define SMU_USB_TUNING		0x13
++#define SMU_USB_PREPARE		0x31
++
++/* Every unanswered message costs ten seconds: after the first one, send no more. */
++int32_t smu_send(uint32_t msg, struct smu_payload *p)
++{
++	static bool dead;
++
++	if (dead)
++		return SMU_MESG_RESP_TIMEOUT;
++	const int32_t resp = send_smu_message_raw(msg, p);
++	if (resp == SMU_MESG_RESP_TIMEOUT) {
++		dead = true;
++		printk(BIOS_ERR, "The SMU does not answer, skipping what needs it\n");
++	}
++	return resp;
++}
++
++bool smu(uint32_t msg, uint32_t arg, uint32_t *out)
++{
++	struct smu_payload p = { .msg = { arg } };
++	const int32_t resp = smu_send(msg, &p);
++
++	if (resp != SMU_MESG_RESP_OK && resp != SMU_MESG_RESP_TIMEOUT)
++		printk(BIOS_WARNING, "SMU message %02x(%08x) answered %x\n", msg, arg,
++		       resp);
++	if (out)
++		memcpy(out, p.msg, 2 * sizeof(*out));
++	return resp == SMU_MESG_RESP_OK;
++}
++
++/* The second mailbox, for the power limits; addresses as in the ryzen_smu Linux driver. */
++#define RSMU_MESSAGE		0x3b10524
++#define RSMU_RESPONSE		0x3b10570
++#define RSMU_ARGUMENTS		0x3b10a40
++
++static uint32_t rsmu_response(void)
++{
++	struct stopwatch sw;
++	uint32_t resp;
++
++	stopwatch_init_msecs_expire(&sw, 1000);
++	do {
++		resp = smn_read32(RSMU_RESPONSE);
++	} while (!resp && !stopwatch_expired(&sw));
++	return resp;
++}
++
++bool rsmu(uint32_t msg, uint32_t arg)
++{
++	uint32_t resp = rsmu_response();
++
++	if (resp) {
++		smn_write32(RSMU_RESPONSE, 0);
++		for (unsigned int i = 0; i < SMU_NUM_ARGS; i++)
++			smn_write32(RSMU_ARGUMENTS + 4 * i, i ? 0 : arg);
++		smn_write32(RSMU_MESSAGE, msg);
++		resp = rsmu_response();
++	}
++	if (resp != SMU_MESG_RESP_OK)
++		printk(BIOS_WARNING, "SMU message R%02x(%08x) answered %x\n", msg, arg, resp);
++	return resp == SMU_MESG_RESP_OK;
++}
++
++/* { address, mask, value, flags }; the SoC code sends the end marker and starts the ports. */
++static void tune_usb(void *unused)
++{
++	static const uint32_t tuning[][4] = {
++		{ 0x16d80118, 0x00000100, 0x00000100, 0x01000001 },
++		{ 0x16d80020, 0x00000008, 0x00000008, 0x01000001 },
++		{ 0x16d60008, 0x00000004, 0x00000004, 0x01000001 },
++		{ 0x16d2003c, 0x00000210, 0x000003c0, 0x01000002 },
++		{ 0x16c0d000, 0x0000ff00, 0x00002100, 0x01000003 },
++		{ 0x16c0d080, 0x0000ff00, 0x00002100, 0x01000003 },
++		{ 0x16c0d100, 0x0000ff00, 0x00002100, 0x01000003 },
++		{ 0x16c0d180, 0x0000ff00, 0x00002100, 0x01000003 },
++		{ 0x16c0c12c, 0x00040000, 0x00000000, 0x01000003 },
++		{ 0x16c0d020, 0x0e000000, 0x0e000000, 0x01000003 },
++		{ 0x16c0d0a0, 0x0e000000, 0x0e000000, 0x01000003 },
++		{ 0x16c0d120, 0x0e000000, 0x0e000000, 0x01000003 },
++		{ 0x16c0d1a0, 0x0e000000, 0x0e000000, 0x01000003 },
++		{ 0x16c0c60c, 0x00010000, 0x00010000, 0x01000003 },
++		{ 0x16d80128, 0x000f003f, 0x00000030, 0x01000001 },
++		{ 0x16d80130, 0x0000000f, 0x00000004, 0x01000001 },
++		{ 0x16d80120, 0xffffffff, 0x00ff0000, 0x01000001 },
++		{ 0x16d80124, 0x000000ff, 0x00000000, 0x01000001 },
++		{ 0x16d80114, 0x000f003f, 0x00000000, 0x01000001 },
++		{ 0x16d80130, 0x00000100, 0x00000100, 0x01000001 },
++		{ 0x16d80130, 0x000f0000, 0x00030000, 0x01000001 },
++		{ 0x16c0d024, 0x00000400, 0x00000400, 0x01000003 },
++		{ 0x16c0d0a4, 0x00000400, 0x00000400, 0x01000003 },
++		{ 0x16c0d124, 0x00000400, 0x00000000, 0x01000003 },
++		{ 0x16c0d1a4, 0x00000400, 0x00000000, 0x01000003 },
++	};
++	unsigned int bad = 0;
++
++	if (!vendor_group(GROUP_USB))
++		return;
++
++	bad += !smu(SMU_USB_PREPARE, 0, NULL);
++	for (size_t i = 0; i < ARRAY_SIZE(tuning); i++) {
++		struct smu_payload p = { .msg = { tuning[i][0], tuning[i][1], tuning[i][2],
++						  tuning[i][3] } };
++
++		bad += smu_send(SMU_USB_TUNING, &p) != SMU_MESG_RESP_OK;
++	}
++	printk(BIOS_INFO, "%zu USB tuning messages, %u refused\n", ARRAY_SIZE(tuning),
++	       bad);
++}
++BOOT_STATE_INIT_ENTRY(BS_PRE_DEVICE, BS_ON_ENTRY, tune_usb, NULL);
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/smu.h b/src/mainboard/gigabyte/b550_aorus_elite_v2/smu.h
+new file mode 100644
+index 00000000..ea9910be
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/smu.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef B550_SMU_H
++#define B550_SMU_H
++
++#include <amdblocks/smu.h>
++#include <types.h>
++
++int32_t smu_send(uint32_t msg, struct smu_payload *p);
++bool smu(uint32_t msg, uint32_t arg, uint32_t *out);
++bool rsmu(uint32_t msg, uint32_t arg);
++
++#endif
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/start_watch.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/start_watch.c
+new file mode 100644
+index 00000000..e6654e68
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/start_watch.c
+@@ -0,0 +1,146 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * The board's start watch.
++ *
++ * An ITE IT5702 at SMBus address 0x68 (the controller behind the Q-Flash Plus button) watches
++ * whether the BIOS comes up after a restart. Read from Gigabyte's F20c:
++ *  - ResetSmi, which is also the ACPI reset register (port 0xb2, value 0xbe), writes 0x10 to its
++ *    register 0x0f right before the reset.
++ *  - DualBiosPlusIte5702Pei checks the signature behind command 0x10, sets register 0x0e to 1
++ *    and 0x0d to 0x78, and writes 0x90 to register 0x0f.
++ * Without that answer the board pulled the reset line about 20 seconds after the restart, in all
++ * starts of coreboot on 2026-12-22 that did not answer. Do what the vendor module does, in the
++ * same order and at the bus speed it uses (coreboot's own setup runs the bus at 400 kHz).
++ */
++
++#include <amdblocks/acpimmio.h>
++#include <amdblocks/smbus.h>
++#include <arch/io.h>
++#include <console/console.h>
++#include <delay.h>
++#include <device/smbus_host.h>
++#include <soc/iomap.h>
++#include <timer.h>
++#include <types.h>
++
++#include "start_watch.h"
++
++#define EC_ADDR			0x68
++#define SMBTIMING_100KHZ	0xa0	/* hardware default */
++#define BLOCK_BYTE_DONE		BIT(7)	/* in SMBHSTSTAT */
++#define EC_WATCH_VALUE		0x0d
++#define   EC_WATCH_VALUE_F20C	0x78
++#define EC_WATCH_ENABLE		0x0e
++#define EC_WATCH_CONTROL	0x0f
++#define   EC_WATCH_ANSWER	0x90
++#define EC_SIGNATURE		0x10
++#define   EC_SIGNATURE_VALUE	0x5ac3a53c
++
++static uintptr_t smbus(void)
++{
++	return (uintptr_t)acpimmio_smbus;
++}
++
++/*
++ * SMBus block read, which the common driver does not offer. Returns the length or -1 - status.
++ *
++ * This one goes through the I/O ports, in the order of Gigabyte's SmBusPei. Through the memory
++ * window the first data byte was lost on this board (a5 c3 5a 00 instead of 3c a5 c3 5a).
++ */
++static int block_read(uint8_t command, uint8_t *data, size_t size)
++{
++	struct stopwatch sw;
++	uint8_t status;
++
++	outb(BLOCK_BYTE_DONE, SMB_BASE_ADDR + SMBHSTSTAT);
++	outb(SMBHST_STAT_VAL_BITS, SMB_BASE_ADDR + SMBHSTSTAT);
++	outb(EC_ADDR << 1 | 1, SMB_BASE_ADDR + SMBHSTADDR);
++	outb(command, SMB_BASE_ADDR + SMBHSTCMD);
++	outb(size, SMB_BASE_ADDR + SMBHSTDAT0);
++	inb(SMB_BASE_ADDR + SMBHSTCTRL);	/* resets the index of the block buffer */
++	outb(SMBHST_CTRL_BLK_RW | SMBHST_CTRL_STRT, SMB_BASE_ADDR + SMBHSTCTRL);
++
++	stopwatch_init_msecs_expire(&sw, 50);
++	do {
++		status = inb(SMB_BASE_ADDR + SMBHSTSTAT) & SMBHST_STAT_VAL_BITS;
++		if (status & SMBHST_STAT_ERROR_BITS || stopwatch_expired(&sw)) {
++			outb(SMBHST_STAT_VAL_BITS, SMB_BASE_ADDR + SMBHSTSTAT);
++			return -1 - status;
++		}
++	} while (status != SMBHST_STAT_INTERRUPT);
++
++	const size_t length = inb(SMB_BASE_ADDR + SMBHSTDAT0);
++
++	for (size_t i = 0; i < length && i < size; i++) {
++		data[i] = inb(SMB_BASE_ADDR + SMBHSTBLKDAT);
++		outb(BLOCK_BYTE_DONE, SMB_BASE_ADDR + SMBHSTSTAT);
++	}
++	outb(SMBHST_STAT_VAL_BITS, SMB_BASE_ADDR + SMBHSTSTAT);
++	return length;
++}
++
++/* The signature, or its last three bytes when the first one got lost on the way. */
++static bool is_controller(uint32_t signature)
++{
++	return signature == EC_SIGNATURE_VALUE ||
++	       (signature & 0xffffff) == EC_SIGNATURE_VALUE >> 8;
++}
++
++static int read_register(uint8_t reg)
++{
++	mdelay(10);	/* as F20c does before every access */
++	return do_smbus_read_byte(smbus(), EC_ADDR, reg);
++}
++
++static int write_register(uint8_t reg, uint8_t value)
++{
++	mdelay(10);
++	return do_smbus_write_byte(smbus(), EC_ADDR, reg, value);
++}
++
++static void answer(void)
++{
++	uint8_t id[4] = { 0 };
++	uint32_t signature = 0;
++	int length = -1;
++
++	for (int tries = 0; tries < 3 && !is_controller(signature); tries++) {
++		mdelay(10);
++		length = block_read(EC_SIGNATURE, id, sizeof(id));
++		signature = id[0] | id[1] << 8 | id[2] << 16 | (uint32_t)id[3] << 24;
++	}
++	if (!is_controller(signature)) {
++		printk(BIOS_WARNING, "Start watch: no controller (length %d, signature %08x)\n",
++		       length, signature);
++		return;
++	}
++
++	const int enable = read_register(EC_WATCH_ENABLE);
++	int done = 0;
++
++	if (enable >= 0 && enable != 1)
++		done |= write_register(EC_WATCH_ENABLE, 1);
++
++	const int value = read_register(EC_WATCH_VALUE);
++
++	if (value >= 0 && value != EC_WATCH_VALUE_F20C)
++		done |= write_register(EC_WATCH_VALUE, EC_WATCH_VALUE_F20C);
++
++	const int control = read_register(EC_WATCH_CONTROL);
++
++	done |= write_register(EC_WATCH_CONTROL, EC_WATCH_ANSWER);
++	printk(done ? BIOS_ERR : BIOS_INFO,
++	       "Start watch: signature %08x, 0d-0f were %02x %02x %02x, answer %s, 0f now %02x\n",
++	       signature, value & 0xff, enable & 0xff, control & 0xff, done ? "FAILED" : "sent",
++	       read_register(EC_WATCH_CONTROL) & 0xff);
++}
++
++void start_watch_answer(void)
++{
++	const uint8_t timing = smbus_read8(SMBTIMING);
++
++	smbus_write8(SMBTIMING, SMBTIMING_100KHZ);
++	answer();
++	smbus_write8(SMBTIMING, timing);
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/start_watch.h b/src/mainboard/gigabyte/b550_aorus_elite_v2/start_watch.h
+new file mode 100644
+index 00000000..bb40f498
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/start_watch.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef B550_START_WATCH_H
++#define B550_START_WATCH_H
++
++void start_watch_answer(void);
++
++#endif
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c
+new file mode 100644
+index 00000000..28c3d836
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c
+@@ -0,0 +1,285 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * CPU voltage controller, a Renesas RAA229004 at SMBus address 0x60. Page 0 is VDDCR_CPU, page 1
++ * is VDDCR_SOC.
++ *
++ * F20c sets it up as one of the first things in every start (GenericComponentPei 09c55d30, the
++ * same again in GenericComponentDxe 73bc). The controller keeps the values over a restart and
++ * loses them when the power goes off, so only a cold start of coreboot shows that they are missing.
++ * What the internal registers mean is not documented; the values are F20c's, and the running board
++ * has them.
++ *
++ * The load line (how much the voltage may drop under load) is "Standard" for a 12 or 16 core CPU,
++ * from a table in F20c. A power off leaves 82 and d2 instead. If the owner changes "CPU Vcore" or
++ * "Vcore SOC Loadline Calibration" in the stock setup, the values here have to follow.
++ *
++ * Registers that already hold F20c's value are not written.
++ */
++
++#include <amdblocks/acpimmio.h>
++#include <amdblocks/smbus.h>
++#include <arch/mmio.h>
++#include <bootstate.h>
++#include <console/console.h>
++#include <delay.h>
++#include <device/smbus_host.h>
++#include <timer.h>
++#include <types.h>
++
++#define VRM_ADDR		0x60
++#define VRM_PAGE		0x00
++#define VRM_VOUT_COMMAND	0x21
++#define VRM_VOUT_OFFSET		0x23
++#define VRM_LOADLINE		0x28
++#define VRM_REVISION		0x98
++#define   VRM_REVISION_1_3	0x33
++#define VRM_DMA_DATA		0xc5	/* four bytes, no length byte: not possible with the SMBus host */
++#define VRM_DMA_ADDR		0xc7
++#define VRM_MODE		0xf0
++#define   VRM_MODE_PMBUS	0x0030	/* F20c clears these: the CPU sets the voltage */
++#define SMBTIMING_100KHZ	0xa0
++
++/* I2C controller 2 shares the pins of the SMBus host. Registers of a DesignWare controller. */
++#define I2C2_BASE		0xfedc4000
++#define I2C_CON			0x00
++#define   I2C_CON_F20C		0x63	/* controller, 100 kHz, repeated start, no target */
++#define I2C_TAR			0x04
++#define   I2C_TAR_MASK		0x39f
++#define I2C_DATA_CMD		0x10
++#define   I2C_CMD_READ		BIT(8)
++#define   I2C_CMD_STOP		BIT(9)
++#define   I2C_CMD_RESTART	BIT(10)
++#define I2C_INTR_MASK		0x30
++#define I2C_RAW_INTR		0x34
++#define   I2C_ABORT		BIT(6)
++#define   I2C_STOP_SEEN		BIT(9)
++#define I2C_RX_TL		0x38
++#define I2C_TX_TL		0x3c
++#define I2C_CLR_INTR		0x40
++#define I2C_ENABLE		0x6c
++#define I2C_STATUS		0x70
++#define   I2C_TX_ROOM		BIT(1)
++#define   I2C_RX_DATA		BIT(3)
++#define   I2C_ACTIVE		BIT(5)
++#define I2C_ENABLE_STATUS	0x9c
++#define PIN_SCL			(0xfed80d00 + 113)	/* pin function registers */
++#define PIN_SDA			(0xfed80d00 + 114)
++#define   PIN_I2C2		1
++
++static const uint16_t load_line[] = { 0x4e, 0x7e };	/* CPU, SOC */
++
++static const struct { uint16_t reg; uint32_t value; } internal[] = {
++	{ 0xe0dd, 0xd9070784 },
++	{ 0xe992, 0x00000000 },
++	{ 0xe993, 0x00000000 },
++	{ 0xea0b, 0xd0000008 },	/* before the load line; the controller keeps the low half only */
++	{ 0x00ea, 0xd0000008 },	/* F20c does this for the SOC rail, 00000800 after a power off */
++};
++
++static bool word_transfer(uint8_t reg, uint16_t *value, bool read)
++{
++	struct stopwatch sw;
++	uint8_t status;
++
++	stopwatch_init_msecs_expire(&sw, 20);
++	while (smbus_read8(SMBHSTSTAT) & SMBHST_STAT_BUSY)
++		if (stopwatch_expired(&sw))
++			return false;
++	smbus_write8(SMBHSTSTAT, SMBHST_STAT_VAL_BITS);
++	smbus_write8(SMBHSTADDR, VRM_ADDR << 1 | read);
++	smbus_write8(SMBHSTCMD, reg);
++	if (!read) {
++		smbus_write8(SMBHSTDAT0, *value & 0xff);
++		smbus_write8(SMBHSTDAT1, *value >> 8);
++	}
++	smbus_write8(SMBHSTCTRL, SMBHST_CTRL_STRT | SMBHST_CTRL_WDT_RW);
++
++	stopwatch_init_msecs_expire(&sw, 20);
++	do {
++		udelay(20);
++		status = smbus_read8(SMBHSTSTAT) & SMBHST_STAT_VAL_BITS;
++		if (status & SMBHST_STAT_ERROR_BITS || stopwatch_expired(&sw)) {
++			smbus_write8(SMBHSTSTAT, SMBHST_STAT_VAL_BITS);
++			return false;
++		}
++	} while (status != SMBHST_STAT_INTERRUPT);
++	if (read)
++		*value = smbus_read8(SMBHSTDAT0) | smbus_read8(SMBHSTDAT1) << 8;
++	smbus_write8(SMBHSTSTAT, SMBHST_STAT_VAL_BITS);
++	return true;
++}
++
++static bool set_page(uint8_t page)
++{
++	const uintptr_t smbus = (uintptr_t)acpimmio_smbus;
++
++	return do_smbus_write_byte(smbus, VRM_ADDR, VRM_PAGE, page) == 0 &&
++	       do_smbus_read_byte(smbus, VRM_ADDR, VRM_PAGE) == page;
++}
++
++static bool set_rail(uint8_t page)
++{
++	uint16_t mode, offset, voltage = 0, new_mode, new_offset = 0;
++
++	if (!set_page(page) || !word_transfer(VRM_MODE, &mode, true) ||
++	    !word_transfer(VRM_VOUT_OFFSET, &offset, true))
++		return false;
++	word_transfer(VRM_VOUT_COMMAND, &voltage, true);
++
++	new_mode = mode & ~VRM_MODE_PMBUS;
++	if (new_mode != mode && !word_transfer(VRM_MODE, &new_mode, false))
++		return false;
++	if (offset && !word_transfer(VRM_VOUT_OFFSET, &new_offset, false))
++		return false;
++	if (!word_transfer(VRM_MODE, &new_mode, true) ||
++	    !word_transfer(VRM_VOUT_OFFSET, &new_offset, true))
++		return false;
++	printk(BIOS_INFO, "VRM: %s mode %04x -> %04x, offset %04x -> %04x, voltage %04x\n",
++	       page ? "SOC" : "CPU", mode, new_mode, offset, new_offset, voltage);
++	return !(new_mode & VRM_MODE_PMBUS) && !new_offset;
++}
++
++static bool set_load_line(uint8_t page)
++{
++	uint16_t old, now = load_line[page];
++
++	if (!set_page(page) || !word_transfer(VRM_LOADLINE, &old, true))
++		return false;
++	if (old != now && !word_transfer(VRM_LOADLINE, &now, false))
++		return false;
++	if (!word_transfer(VRM_LOADLINE, &now, true))
++		return false;
++	printk(BIOS_INFO, "VRM: %s load line %04x -> %04x\n", page ? "SOC" : "CPU", old, now);
++	return now == load_line[page];
++}
++
++static uint32_t i2c_read(uint8_t reg)
++{
++	return read32p(I2C2_BASE + reg);
++}
++
++static void i2c_write(uint8_t reg, uint32_t value)
++{
++	write32p(I2C2_BASE + reg, value);
++}
++
++static bool i2c_wait(uint8_t reg, uint32_t mask, uint32_t value)
++{
++	return wait_ms(10, (i2c_read(reg) & mask) == value);
++}
++
++static bool i2c_enable(bool on)
++{
++	i2c_write(I2C_ENABLE, on);
++	return i2c_wait(I2C_ENABLE_STATUS, 1, on);
++}
++
++static bool i2c_open(void)
++{
++	if (!i2c_enable(false))
++		return false;
++	i2c_write(I2C_INTR_MASK, 0);
++	i2c_write(I2C_RX_TL, 0);
++	i2c_write(I2C_TX_TL, 0);
++	i2c_write(I2C_CON, I2C_CON_F20C);
++	i2c_write(I2C_TAR, (i2c_read(I2C_TAR) & ~I2C_TAR_MASK) | VRM_ADDR);
++	return i2c_enable(true) && i2c_wait(I2C_STATUS, I2C_ACTIVE, 0);
++}
++
++/* Send bytes; with an answer: repeated start, then read it. */
++static bool i2c_transfer(const uint8_t *out, size_t out_len, uint8_t *in, size_t in_len)
++{
++	i2c_read(I2C_CLR_INTR);
++	for (size_t i = 0; i < out_len; i++) {
++		if (i2c_read(I2C_RAW_INTR) & I2C_ABORT || !i2c_wait(I2C_STATUS, I2C_TX_ROOM, I2C_TX_ROOM))
++			return false;
++		i2c_write(I2C_DATA_CMD, out[i] | (!in_len && i == out_len - 1 ? I2C_CMD_STOP : 0));
++	}
++	for (size_t i = 0; i < in_len; i++) {
++		i2c_write(I2C_DATA_CMD, I2C_CMD_READ | (i ? 0 : I2C_CMD_RESTART) |
++			  (i == in_len - 1 ? I2C_CMD_STOP : 0));
++		if (!i2c_wait(I2C_STATUS, I2C_RX_DATA, I2C_RX_DATA))
++			return false;
++		in[i] = i2c_read(I2C_DATA_CMD);
++	}
++	return i2c_wait(I2C_RAW_INTR, I2C_STOP_SEEN, I2C_STOP_SEEN) &&
++	       !(i2c_read(I2C_RAW_INTR) & I2C_ABORT);
++}
++
++static bool internal_read(uint16_t reg, uint32_t *value)
++{
++	const uint8_t pointer[] = { VRM_DMA_ADDR, reg & 0xff, reg >> 8 }, data = VRM_DMA_DATA;
++	uint8_t in[4];
++
++	if (!i2c_transfer(pointer, sizeof(pointer), NULL, 0))
++		return false;
++	udelay(100);
++	if (!i2c_transfer(&data, 1, in, sizeof(in)))
++		return false;
++	*value = in[0] | in[1] << 8 | in[2] << 16 | (uint32_t)in[3] << 24;
++	return true;
++}
++
++static bool internal_write(uint16_t reg, uint32_t value)
++{
++	const uint8_t pointer[] = { VRM_DMA_ADDR, reg & 0xff, reg >> 8 };
++	const uint8_t data[] = { VRM_DMA_DATA, value, value >> 8, value >> 16, value >> 24 };
++
++	if (!i2c_transfer(pointer, sizeof(pointer), NULL, 0))
++		return false;
++	udelay(100);
++	return i2c_transfer(data, sizeof(data), NULL, 0);
++}
++
++static bool set_internal(void)
++{
++	const uint8_t scl = read8p(PIN_SCL), sda = read8p(PIN_SDA);
++	bool ok;
++
++	write8p(PIN_SCL, (scl & ~3) | PIN_I2C2);
++	write8p(PIN_SDA, (sda & ~3) | PIN_I2C2);
++	ok = i2c_open();
++	for (size_t i = 0; ok && i < ARRAY_SIZE(internal); i++) {
++		uint32_t old = 0, now = 0;
++
++		ok = internal_read(internal[i].reg, &old);
++		if (ok && old != internal[i].value) {
++			ok = internal_write(internal[i].reg, internal[i].value);
++			udelay(100);
++		}
++		ok = ok && internal_read(internal[i].reg, &now) &&
++		     (now == internal[i].value ||
++		      (internal[i].reg == 0xea0b && (uint16_t)now == (uint16_t)internal[i].value));
++		printk(ok ? BIOS_INFO : BIOS_ERR, "VRM: [%04x] %08x -> %08x%s\n", internal[i].reg, old,
++		       now, ok ? "" : " FAILED");
++	}
++	i2c_enable(false);
++	write8p(PIN_SCL, scl);
++	write8p(PIN_SDA, sda);
++	return ok;
++}
++
++static void set_voltage_controller(void *unused)
++{
++	const uint8_t timing = smbus_read8(SMBTIMING);
++	int revision;
++	bool ok = false;
++
++	smbus_write8(SMBTIMING, SMBTIMING_100KHZ);
++	revision = do_smbus_read_byte((uintptr_t)acpimmio_smbus, VRM_ADDR, VRM_REVISION);
++	if (revision != VRM_REVISION_1_3) {
++		printk(BIOS_ERR, "VRM: no controller (%d), nothing written\n", revision);
++	} else {
++		ok = set_rail(1);
++		ok = set_rail(0) && ok;
++		ok = set_page(0) && ok;
++		ok = set_internal() && ok;
++		ok = set_load_line(0) && ok;
++		ok = set_load_line(1) && ok;
++		ok = set_page(0) && ok;
++		printk(ok ? BIOS_INFO : BIOS_ERR, "VRM: %s\n", ok ? "as F20c sets it" : "NOT COMPLETE");
++	}
++	smbus_write8(SMBTIMING, timing);
++}
++BOOT_STATE_INIT_ENTRY(BS_PRE_DEVICE, BS_ON_ENTRY, set_voltage_controller, NULL);
+diff --git a/src/soc/amd/common/block/acpi/ivrs.c b/src/soc/amd/common/block/acpi/ivrs.c
+index 618069f6..f97ae2d3 100644
+--- a/src/soc/amd/common/block/acpi/ivrs.c
++++ b/src/soc/amd/common/block/acpi/ivrs.c
+@@ -141,6 +141,18 @@ static unsigned long acpi_ivhd_misc(unsigned long current, struct device *dev)
+ 	return current;
+ }
+ 
++/*
++ * An XAPIC_ONLY coreboot and its SMM handler cannot work with cores in x2APIC mode, so do not offer
++ * it to the OS: Linux switches to x2APIC when this image of the feature register has the bit. The
++ * vendor BIOS of AM4 boards clears it too, together with the guest virtual APIC.
++ */
++static uint64_t os_visible_features(uint64_t efr)
++{
++	if (CONFIG(XAPIC_ONLY))
++		efr &= ~(uint64_t)(MMIO_EXT_FEATURE_XT_SUP | MMIO_EXT_FEATURE_GA_SUP);
++	return efr;
++}
++
+ static unsigned long acpi_fill_ivrs40(unsigned long current, acpi_ivrs_ivhd_t *ivhd,
+ 				       struct device *nb_dev, struct device *iommu_dev)
+ {
+@@ -165,7 +177,8 @@ static unsigned long acpi_fill_ivrs40(unsigned long current, acpi_ivrs_ivhd_t *i
+ 	ivhd_40->iommu_attributes = ivhd->iommu_feature_info & 0xfffe000;
+ 
+ 	if (pci_read_config32(iommu_dev, ivhd_40->capability_offset) & EFR_FEATURE_SUP) {
+-		ivhd_40->efr_reg_image_low  = read32p(ivhd_40->iommu_base_low + 0x30);
++		ivhd_40->efr_reg_image_low = os_visible_features(
++			read32p(ivhd_40->iommu_base_low + 0x30));
+ 		ivhd_40->efr_reg_image_high = read32p(ivhd_40->iommu_base_low + 0x34);
+ 		ivhd_40->efr_reg_image2_low  = read32p(ivhd_40->iommu_base_low + 0x1a0);
+ 		ivhd_40->efr_reg_image2_high = read32p(ivhd_40->iommu_base_low + 0x1a4);
+@@ -226,7 +239,8 @@ static unsigned long acpi_fill_ivrs11(unsigned long current, acpi_ivrs_ivhd_t *i
+ 	ivhd_11->iommu_attributes.msi_num_ppr = ivhd11_attr_ptr->msi_num_ppr;
+ 
+ 	if (pci_read_config32(iommu_dev, ivhd_11->capability_offset) & EFR_FEATURE_SUP) {
+-		ivhd_11->efr_reg_image_low  = read32p(ivhd_11->iommu_base_low + 0x30);
++		ivhd_11->efr_reg_image_low = os_visible_features(
++			read32p(ivhd_11->iommu_base_low + 0x30));
+ 		ivhd_11->efr_reg_image_high = read32p(ivhd_11->iommu_base_low + 0x34);
+ 		ivhd_11->efr_reg_image2_low  = read32p(ivhd_11->iommu_base_low + 0x1a0);
+ 		ivhd_11->efr_reg_image2_high = read32p(ivhd_11->iommu_base_low + 0x1a4);
+@@ -329,7 +343,7 @@ static unsigned long acpi_fill_ivrs(acpi_ivrs_t *ivrs, unsigned long current)
+ 		}
+ 		const uintptr_t iommu_base = (uintptr_t)iommu_base64;
+ 		mmio_x18_value = read64p(iommu_base + 0x18);
+-		mmio_x30_value = read64p(iommu_base + 0x30);
++		mmio_x30_value = os_visible_features(read64p(iommu_base + 0x30));
+ 		mmio_x4000_value = read64p(iommu_base + 0x4000);
+ 
+ 		ivhd->flags |= ((mmio_x30_value & MMIO_EXT_FEATURE_PPR_SUP) ?
+diff --git a/src/soc/amd/common/block/cpu/update_microcode.c b/src/soc/amd/common/block/cpu/update_microcode.c
+index 3d6f2fe0..8490b427 100644
+--- a/src/soc/amd/common/block/cpu/update_microcode.c
++++ b/src/soc/amd/common/block/cpu/update_microcode.c
+@@ -7,7 +7,10 @@
+ #include <cpu/amd/microcode.h>
+ #include <cpu/amd/msr.h>
+ #include <cpu/cpu.h>
++#include <cpu/x86/lapic.h>
+ #include <cpu/x86/msr.h>
++#include <delay.h>
++#include <smp/spinlock.h>
+ #include <stdio.h>
+ #include <timestamp.h>
+ #include <types.h>
+@@ -35,41 +38,85 @@ struct microcode {
+ 
+ static const struct microcode *ucode;
+ 
++/*
++ * The CPU must read the patch from RAM. With a pointer into the memory mapped flash the
++ * WRMSR raises #GP on every thread that loads while another one programs the flash, for
++ * example with the flash console (seen on Vermeer).
++ */
++static uint8_t ucode_ram[16 * KiB] __aligned(4096);
++
++/* One load at a time. */
++DECLARE_SPIN_LOCK(ucode_lock)
++
++#define LOAD_ATTEMPTS 3
++
++/*
++ * Returns false if the CPU refuses the patch with #GP. x86_exception() then continues at
++ * ucode_wrmsr_refused instead of halting. The labels are global, so never inline this.
++ */
++static __attribute__((noinline)) bool write_patch_loader(uintptr_t patch)
++{
++	uint32_t eax = patch;
++
++	asm volatile (
++		".globl ucode_wrmsr\n"
++		"ucode_wrmsr:\n\t"
++		"wrmsr\n\t"
++		"movl $1, %%eax\n\t"
++		"jmp 1f\n"
++		".globl ucode_wrmsr_refused\n"
++		"ucode_wrmsr_refused:\n\t"
++		"xorl %%eax, %%eax\n"
++		"1:\n"
++		: "+a" (eax)
++		: "c" (MSR_PATCH_LOADER), "d" ((uint32_t)((uint64_t)patch >> 32))
++		: "memory", "cc");
++
++	return eax;
++}
++
+ /* This function requires the ucode variable to be initialized by amd_load_microcode_from_cbfs()
+-   and then allocated memory should be freed by the amd_free_microcode(). */
++   and to be cleared afterwards by amd_free_microcode(). */
+ void amd_apply_microcode_patch(void)
+ {
+-	uint32_t new_patch_id;
+-	msr_t msr;
++	uint32_t old_patch_id, new_patch_id;
++	unsigned int refused = 0;
+ 
+ 	if (!ucode) {
+ 		printk(BIOS_ERR, "%s: NULL pointer to microcode\n", __func__);
+ 		return;
+ 	}
+ 
+-	/* The PSP or a preceding firmware stage may have installed a newer patch. */
+-	msr = rdmsr(IA32_BIOS_SIGN_ID);
+-	if (msr.lo >= ucode->patch_id) {
+-		printk(BIOS_DEBUG, "microcode: current patch 0x%08x >= bundled 0x%08x\n",
+-		       msr.lo, ucode->patch_id);
++	/* The threads of a core share the patch. The first one loads it. */
++	if (initial_lapicid() % get_threads_per_core())
+ 		return;
+-	}
+-
+-	msr.raw = (uintptr_t)ucode;
+ 
+-	wrmsr(MSR_PATCH_LOADER, msr);
++	spin_lock(&ucode_lock);
++
++	/* The PSP or a preceding firmware stage may have installed it. */
++	old_patch_id = new_patch_id = rdmsr(IA32_BIOS_SIGN_ID).lo;
++	while (new_patch_id < ucode->patch_id && refused < LOAD_ATTEMPTS) {
++		if (write_patch_loader((uintptr_t)ucode)) {
++			new_patch_id = rdmsr(IA32_BIOS_SIGN_ID).lo;
++			break;
++		}
++		refused++;
++		udelay(1000);
++	}
+ 
+-	printk(BIOS_DEBUG, "microcode: patch id to apply = 0x%08x\n", ucode->patch_id);
++	spin_unlock(&ucode_lock);
+ 
+-	msr = rdmsr(IA32_BIOS_SIGN_ID);
+-	new_patch_id = msr.lo;
++	if (refused)
++		printk(BIOS_ERR, "microcode: APIC %u: patch refused %u times\n",
++		       initial_lapicid(), refused);
+ 
+-	if (new_patch_id == ucode->patch_id)
+-		printk(BIOS_INFO, "microcode: being updated to patch id = 0x%08x succeeded\n",
+-		       new_patch_id);
++	/* The CPU works with the older level too, and the OS can still update it. */
++	if (new_patch_id < ucode->patch_id)
++		printk(BIOS_ERR, "microcode: APIC %u: update from 0x%08x to 0x%08x failed\n",
++		       initial_lapicid(), old_patch_id, ucode->patch_id);
+ 	else
+-		printk(BIOS_ERR, "microcode: being updated to patch id = 0x%08x failed\n",
+-		       new_patch_id);
++		printk(BIOS_INFO, "microcode: APIC %u: patch id 0x%08x, was 0x%08x\n",
++		       initial_lapicid(), new_patch_id, old_patch_id);
+ }
+ 
+ static uint16_t get_equivalent_processor_rev_id(void)
+@@ -95,37 +142,29 @@ void amd_load_microcode_from_cbfs(void)
+ {
+ 	char name[] = CPU_MICROCODE_BLOB_NAME;
+ 	uint16_t equivalent_processor_rev_id;
++	size_t size;
+ 
+ 	if (ucode)
+ 		return;
+ 
+-	/* Store the pointer to the buffer in global variable, so each CPU doesn't need to read
+-	 * the uCode from flash. Note that this code assumes all cores are the same */
++	/* Keep the uCode in RAM, so no CPU needs to read it from flash. Note that this code
++	 * assumes all cores are the same */
+ 	timestamp_add_now(TS_READ_UCODE_START);
+ 	equivalent_processor_rev_id = get_equivalent_processor_rev_id();
+ 	snprintf(name, sizeof(name), CPU_MICROCODE_BLOB_FORMAT, equivalent_processor_rev_id);
+ 
+-	ucode = cbfs_map(name, NULL);
+-	if (!ucode) {
++	size = cbfs_load(name, ucode_ram, sizeof(ucode_ram));
++	if (size < sizeof(struct microcode))
+ 		printk(BIOS_WARNING, "%s not found. Skipping updates.\n", name);
+-		timestamp_add_now(TS_READ_UCODE_END);
+-		return;
+-	}
+-
+-	if (find_microcode(ucode, equivalent_processor_rev_id) == NULL) {
+-		cbfs_unmap((void *)ucode);
+-		ucode = NULL;
+-	}
++	else
++		ucode = find_microcode((const void *)ucode_ram, equivalent_processor_rev_id);
+ 
+ 	timestamp_add_now(TS_READ_UCODE_END);
+ }
+ 
+ void amd_free_microcode(void)
+ {
+-	if (ucode) {
+-		cbfs_unmap((void *)ucode);
+-		ucode = NULL;
+-	}
++	ucode = NULL;
+ }
+ 
+ void *amd_microcode_find(void)
+diff --git a/src/soc/amd/common/block/smbus/Makefile.mk b/src/soc/amd/common/block/smbus/Makefile.mk
+index 50b9fdc4..046e8926 100644
+--- a/src/soc/amd/common/block/smbus/Makefile.mk
++++ b/src/soc/amd/common/block/smbus/Makefile.mk
+@@ -2,6 +2,7 @@
+ ifeq ($(CONFIG_SOC_AMD_COMMON_BLOCK_SMBUS),y)
+ 
+ bootblock-y += smbus_early_fch.c
++bootblock-y += smbus.c
+ romstage-y += smbus.c
+ ramstage-y += smbus.c
+ ramstage-y += sm.c
+diff --git a/src/soc/amd/vermeer/Kconfig b/src/soc/amd/vermeer/Kconfig
+index 4f42f40f..76e61520 100644
+--- a/src/soc/amd/vermeer/Kconfig
++++ b/src/soc/amd/vermeer/Kconfig
+@@ -405,6 +405,36 @@ config VERMEER_PCIE_STOCK_DESCRIPTOR
+ 	  Stock loads GPU/NVMe with link word 0x180001 (speed auto) and misc word 7,
+ 	  and the chipset with misc 7 as well. Overrides the *_MAX_SPEED options.
+ 
++config VERMEER_BOARD_LINK_HOOKS
++	bool
++	help
++	  Call mainboard_before_links() before the first DXIO request and
++	  mainboard_links_trained() after the last training event.
++
++config VERMEER_PCIE_VENDOR_TUNING
++	bool
++	depends on VERMEER_PCIE_STOCK_STRAPS
++	select VERMEER_BOARD_LINK_HOOKS
++	help
++	  Also do what the F20c firmware of the B550 AORUS ELITE V2 does beyond
++	  the MSI sequence: more straps, the core and port registers after the
++	  training, and mainboard_chipset_link_ready() before the chipset link
++	  is raised.
++
++config VERMEER_SMU_WINDOW
++	bool
++	help
++	  Open the MMIO window of the SMU at 0xfd000000 as the vendor firmware
++	  does, but not the one of the PSP. The doorbell of the CPPC mailbox
++	  (VERMEER_CPPC_PCC) lies in it. Without the window a write to the
++	  doorbell reaches nobody, or whatever PCI device has that address.
++
++config VERMEER_HIGH_WINDOW_AFTER_DRAM
++	bool
++	help
++	  Put the PCI window above 4 GiB between the end of DRAM and 512 GiB
++	  instead of above 1 TiB. Which one a vendor uses differs.
++
+ config VERMEER_PCIE_GEN4_START
+ 	bool "Ask the SMU to train GPU/NVMe at Gen4 (stock straps and misc)"
+ 	default n
+@@ -525,7 +555,7 @@ config VERMEER_PCIE_SMU_TARGET_SPEED
+ 	int "Chipset target speed for the DXIO speed-change experiment"
+ 	range 2 3
+ 	default 2
+-	depends on VERMEER_PCIE_SMU_SPEED_EXPERIMENT
++	depends on VERMEER_PCIE_SMU_SPEED_EXPERIMENT || VERMEER_BOARD_LINK_HOOKS
+ 
+ config VERMEER_PCIE_SMU_ENDPOINT_SPEED
+ 	bool "Try the stock DXIO speed-change request on the GPU and NVMe links"
+@@ -602,6 +632,30 @@ config VERMEER_FLASH_LOG_BANK
+ 	help
+ 	  Offset of coreboot.rom in the flash chip.
+ 
++config VERMEER_FLASH_LOG_FIXED_BASE
++	hex
++	default 0x0
++	depends on VERMEER_FLASH_LOG
++	help
++	  Absolute flash address of the log. Zero means the FMAP region CONSOLE
++	  in the bank above.
++
++config VERMEER_CHAINLOADED
++	bool
++	help
++	  The vendor BIOS stays in the flash and starts coreboot by jumping to
++	  the reset vector of a bootblock that it copied to DRAM. The AMD
++	  directories and firmware are not part of coreboot.rom then, and the
++	  other threads still start at the vendor image's reset vector.
++
++config VERMEER_RESET_IMAGE_END
++	hex
++	default 0xa280000
++	help
++	  End of the image the PSP loads. A released AP starts 16 bytes below,
++	  with a CS base 64 KiB below. Without a chain loader this is the end of
++	  the bootblock, ROMSTAGE_ADDR.
++
+ config VERMEER_AMDFW_SIZE
+ 	hex
+ 	default 0x90f000
+diff --git a/src/soc/amd/vermeer/Makefile.mk b/src/soc/amd/vermeer/Makefile.mk
+index a3c55c99..7e481d57 100644
+--- a/src/soc/amd/vermeer/Makefile.mk
++++ b/src/soc/amd/vermeer/Makefile.mk
+@@ -102,6 +102,12 @@ $(PSP_BIOSBIN_FILE): $(PSP_ELF_FILE) $(AMDCOMPRESS)
+ 	$(AMDCOMPRESS) --infile $(PSP_ELF_FILE) --outfile $@ --elfcopy \
+ 		--maxsize $(PSP_BIOSBIN_SIZE)
+ 
++ifeq ($(CONFIG_VERMEER_CHAINLOADED),y)
++# Only the bootblock: the AMD firmware stays where the vendor put it.
++VERMEER_AMDFW_REGIONS :=
++$(objcbfs)/bootblock.bin: $(PSP_BIOSBIN_FILE)
++	cp $< $@
++else
+ # The AMDFW region: the vendor's first VERMEER_AMDFW_SIZE bytes with the patched
+ # directories. The BIOS reset image goes into the BIOS_BIN region.
+ $(obj)/amdfw.rom: $(PSP_BIOSBIN_FILE) $(obj)/fmap_config.h $(vermeer_amdfw) \
+@@ -121,6 +127,7 @@ $(obj)/amdfw.rom: $(PSP_BIOSBIN_FILE) $(obj)/fmap_config.h $(vermeer_amdfw) \
+ # the name is mandatory for the 'add_bootblock' directive.
+ $(objcbfs)/bootblock.bin: $(obj)/amdfw.rom
+ 	cp $< $@
++endif
+ 
+ # Board-specific vendor areas kept at their original offsets (see the board's FMAP),
+ # e.g. the board ID that MSI's Flash BIOS button checks. A board lists their FMAP
+diff --git a/src/soc/amd/vermeer/acpi/mmio.asl b/src/soc/amd/vermeer/acpi/mmio.asl
+index 47bc8e02..8be2baeb 100644
+--- a/src/soc/amd/vermeer/acpi/mmio.asl
++++ b/src/soc/amd/vermeer/acpi/mmio.asl
+@@ -110,8 +110,6 @@ Device (FUR0)
+ 	{
+ 		Return (STAT)
+ 	}
+-
+-	AOAC_DEVICE(FCH_AOAC_DEV_UART0, 0)
+ }
+ #endif
+ 
+@@ -148,10 +146,14 @@ Device (FUR1) {
+ 	{
+ 		Return (STAT)
+ 	}
+-
+-	AOAC_DEVICE(FCH_AOAC_DEV_UART1, 0)
+ }
+ 
++/*
++ * No power resources for the UARTs and the I2C controllers. Linux switches off every power resource without a
++ * user, and the controllers stay off after a power off. The stock firmware of the B550 AORUS
++ * ELITE V2 talks to the CPU voltage controller through I2C2 before it touches the AOAC registers
++ * and would find it without power. Its own tables have no power resources either.
++ */
+ Device (I2C0) {
+ 	Name (_HID, "AMDI0010")
+ 	Name (_UID, 0x0)
+@@ -185,8 +187,6 @@ Device (I2C0) {
+ 	{
+ 		Return (STAT)
+ 	}
+-
+-	AOAC_DEVICE(FCH_AOAC_DEV_I2C0, 0)
+ }
+ 
+ Device (I2C1) {
+@@ -222,8 +222,6 @@ Device (I2C1) {
+ 	{
+ 		Return (STAT)
+ 	}
+-
+-	AOAC_DEVICE(FCH_AOAC_DEV_I2C1, 0)
+ }
+ 
+ Device (I2C2) {
+@@ -259,8 +257,6 @@ Device (I2C2) {
+ 	{
+ 		Return (STAT)
+ 	}
+-
+-	AOAC_DEVICE(FCH_AOAC_DEV_I2C2, 0)
+ }
+ 
+ Device (I2C3)
+@@ -301,11 +297,6 @@ Device (I2C3)
+ 	{
+ 		Return (STAT)
+ 	}
+-
+-/* If this device is shared with PSP, then PSP takes care of power management */
+-#if !CONFIG(SOC_AMD_COMMON_BLOCK_I2C3_TPM_SHARED_WITH_PSP)
+-	AOAC_DEVICE(FCH_AOAC_DEV_I2C3, 0)
+-#endif
+ }
+ 
+ Device (MISC)
+diff --git a/src/soc/amd/vermeer/ccx.c b/src/soc/amd/vermeer/ccx.c
+index 8c4b9a15..6f9250f2 100644
+--- a/src/soc/amd/vermeer/ccx.c
++++ b/src/soc/amd/vermeer/ccx.c
+@@ -41,8 +41,11 @@
+ 
+ #define MAX_CCDS		8
+ 
+-/* The bootblock ends at ROMSTAGE_ADDR; real-mode CS base is 64 KiB below that. */
+-#define STUB_ADDR		(CONFIG_ROMSTAGE_ADDR - VERMEER_AP_STUB_SIZE)
++/* Real-mode CS base of a released AP is 64 KiB below the end of the PSP's image. */
++#define STUB_ADDR		(CONFIG_VERMEER_RESET_IMAGE_END - VERMEER_AP_STUB_SIZE)
++_Static_assert(CONFIG(VERMEER_CHAINLOADED) ||
++	       CONFIG_VERMEER_RESET_IMAGE_END == CONFIG_ROMSTAGE_ADDR,
++	       "the bootblock is the image the PSP loads");
+ 
+ extern const uint8_t vermeer_ap_stub[];
+ 
+diff --git a/src/soc/amd/vermeer/cppc_pcc.c b/src/soc/amd/vermeer/cppc_pcc.c
+index 0254190b..8c93c5f1 100644
+--- a/src/soc/amd/vermeer/cppc_pcc.c
++++ b/src/soc/amd/vermeer/cppc_pcc.c
+@@ -33,7 +33,9 @@
+ #include <delay.h>
+ #include <device/device.h>
+ #include <device/mmio.h>
++#include <amdblocks/smn.h>
+ #include <amdblocks/smu.h>
++#include <soc/pci_windows.h>
+ #include <soc/smu.h>
+ #include <string.h>
+ #include <timer.h>
+@@ -128,6 +130,12 @@ static void cppc_pcc_init(void *unused)
+ 		printk(BIOS_ERR, "Vermeer PCC: CPU count %u unusable, not published\n", ncpus);
+ 		return;
+ 	}
++	/* The doorbell only exists while the MMIO window of the SMU is open. */
++	const uint32_t window = smn_read32(VERMEER_IOHC_MISC_SMN_BASE + 0x2e8);
++	if ((window & 0xfff00001) != ((PCC_DOORBELL & 0xfff00000) | 1)) {
++		printk(BIOS_ERR, "Vermeer PCC: SMU window %08x closed, not published\n", window);
++		return;
++	}
+ 	if (smu(SMC_MSG_GET_CPPC_INFO, 0, 0, &info) != 1 || !(info & 3)) {
+ 		printk(BIOS_ERR, "Vermeer PCC: GetCppcInfo %08x: service not running, not published\n",
+ 		       info);
+diff --git a/src/soc/amd/vermeer/cpu.c b/src/soc/amd/vermeer/cpu.c
+index 388e9a9b..94ee6848 100644
+--- a/src/soc/amd/vermeer/cpu.c
++++ b/src/soc/amd/vermeer/cpu.c
+@@ -1,7 +1,10 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
+ #include <amdblocks/cpu.h>
++#include <cpu/amd/msr.h>
+ #include <cpu/cpu.h>
++#include <cpu/x86/cache.h>
++#include <cpu/x86/msr.h>
+ #include <device/device.h>
+ #include <soc/cpu.h>
+ 
+@@ -32,8 +35,23 @@ void __weak vermeer_core_policy(void)
+ {
+ }
+ 
++/*
++ * Make CR0.CD of one thread count for both threads of its core. Whoever changes the MTRRs turns the
++ * cache off in one thread at a time, as Linux does right after it has started all CPUs. Without this
++ * bit the other thread goes on with the cache while the types change under it, and the caches of the
++ * cores no longer agree: threads wait for ever for a value that has long been written. The bit is 0
++ * after a reset. It may only be set once both threads run with their cache on, else both lose it.
++ */
++static void share_cache_disable(void)
++{
++	msr_set(BU_CFG_MSR, COMBINE_CR0_CD);
++	/* Drop what the threads may have cached while they set up their own MTRRs. */
++	wbinvd();
++}
++
+ static void vermeer_cpu_init(struct device *cpu)
+ {
++	share_cache_disable();
+ 	amd_cpu_init(cpu);
+ 	vermeer_core_policy();
+ }
+diff --git a/src/soc/amd/vermeer/dxio.c b/src/soc/amd/vermeer/dxio.c
+index c0f60ad6..b4a08d1f 100644
+--- a/src/soc/amd/vermeer/dxio.c
++++ b/src/soc/amd/vermeer/dxio.c
+@@ -193,6 +193,29 @@ static const struct vermeer_dxio_board msi_board = {
+ 	.num_pads = ARRAY_SIZE(msi_pads),
+ };
+ 
++__weak bool mainboard_vendor_links(void)
++{
++	return true;
++}
++
++__weak bool mainboard_chipset_link_rises(void)
++{
++	return false;
++}
++
++/* A board with VERMEER_BOARD_LINK_HOOKS decides at run time. */
++static bool vendor_tuning(void)
++{
++	if (!CONFIG(VERMEER_BOARD_LINK_HOOKS))
++		return CONFIG(VERMEER_PCIE_VENDOR_TUNING);
++	return mainboard_vendor_links();
++}
++
++static bool stock_straps(void)
++{
++	return CONFIG(VERMEER_PCIE_STOCK_STRAPS) || (CONFIG(VERMEER_BOARD_LINK_HOOKS) && vendor_tuning());
++}
++
+ __weak const struct vermeer_dxio_board *mainboard_dxio_board(void)
+ {
+ 	return &msi_board;
+@@ -464,6 +487,12 @@ static void build_platform(void)
+ 				engine->link &= ~0xf0U;
+ 			engine->misc = 7;
+ 		}
++		/*
++		 * With misc word 0 the chipset link trains at Gen1 but fails the equalization
++		 * for Gen3 and starts again from the beginning, without end.
++		 */
++		if (i == 2 && mainboard_chipset_link_rises())
++			engine->misc = 7;
+ 		if (CONFIG(VERMEER_PCIE_GEN4_START) && i != 2) {
+ 			/* Stock straps/misc, but ask for Gen4 in bits 4:7. */
+ 			engine->link = (engine->link & ~0xf0U) | (4U << 4);
+@@ -473,9 +502,9 @@ static void build_platform(void)
+ 			       "Gen4 donor experiment: CPU engine %zu link %08x misc %08x\n",
+ 			       i, engine->link, engine->misc);
+ 		}
+-		dxio_printk(BIOS_INFO, "Vermeer DXIO: engine %zu lanes %u-%u devfn %02x reset %u\n",
++		dxio_printk(BIOS_INFO, "Vermeer DXIO: engine %zu lanes %u-%u devfn %02x reset %u misc %u\n",
+ 		       i, engine->start_lane, engine->end_lane, ports[i].devfn,
+-		       engine->gpio_group);
++		       engine->gpio_group, (unsigned int)engine->misc);
+ 	}
+ 
+ 	/* MS-7C02 H.40 $A26 uses two independent long-channel SATA links. */
+@@ -862,6 +891,35 @@ static bool map_port_devices(void)
+  * offset 27f is Auto (0f) throughout the saved NVAR chain, so CBS does not
+  * override its true PCD default. The two 10a/10b straps are unconditional ones.
+  */
++static uint32_t strap_window(unsigned int wrapper)
++{
++	return 0x090467ac + ((VERMEER_NBIO_HW_INDEX + wrapper * 4) << 12);
++}
++
++static void write_strap(uint32_t index, unsigned int strap, uint32_t value)
++{
++	smn_write32(index, strap - 0x20000U);
++	smn_write32(index + 4, value);
++}
++
++static bool link_update(unsigned int wrapper, unsigned int port,
++			const struct vermeer_link_reg *r)
++{
++	const uint32_t reg = r->offset + VERMEER_NBIO_SMN_OFFSET + (wrapper << 22) +
++			     (port << 12);
++	const uint32_t before = smn_read32(reg);
++
++	if (before == UINT32_MAX)
++		return false;
++	smn_write32(reg, (before & ~r->mask) | r->value);
++	const uint32_t after = smn_read32(reg);
++	if ((after & r->mask) == r->value)
++		return true;
++	printk(BIOS_INFO, "Vermeer DXIO: [%08x] %08x -> %08x, wanted %08x in %08x\n", reg,
++	       before, after, r->value, r->mask);
++	return false;
++}
++
+ /*
+  * Per-wrapper straps the stock 1.J5 AmdNbioPciePei writes before reconfig,
+  * recorded by tools/emu_stock_pei.py (wrapper 0 strap 0x75 = 2, wrapper 1 = 3;
+@@ -880,10 +938,15 @@ static void write_stock_wrapper_straps(uint32_t index, unsigned int wrapper)
+ 	};
+ 	smn_write32(index, 0x075 - 0x20000U);
+ 	smn_write32(index + 4, 2 + wrapper);
++	if (vendor_tuning())
++		write_strap(index, 0x010, 1);
+ 	for (size_t i = 0; i < ARRAY_SIZE(straps); i++) {
+ 		smn_write32(index, straps[i].strap - 0x20000U);
+ 		smn_write32(index + 4, straps[i].value);
+ 	}
++	/* This vendor writes the subsystem IDs after the training. */
++	if (vendor_tuning())
++		return;
+ 	const struct vermeer_dxio_board *board = mainboard_dxio_board();
+ 	smn_write32(index, 0x09a - 0x20000U);
+ 	smn_write32(index + 4, board->subsystem_device);
+@@ -894,6 +957,86 @@ static void write_stock_wrapper_straps(uint32_t index, unsigned int wrapper)
+ 		    ARRAY_SIZE(straps));
+ }
+ 
++/*
++ * The ID a root port uses on its link. The early chipset fixup leaves its temporary one,
++ * 02:00.0, in the port of the chipset, which is also the ID of the first device behind it.
++ */
++static bool set_port_ids(void)
++{
++	bool good = true;
++
++	for (size_t i = 0; i < dxio_engines; i++) {
++		const struct dxio_engine *engine = &platform->engine[i];
++		const unsigned int wrapper = engine->mac & 0xff, port = (engine->mac >> 8) & 0xff;
++		const struct vermeer_link_reg id = {
++			LINK_PORT + 0x084, 0xffff,
++			engine->devfn > 0xff ? mainboard_dxio_board()->chipset_devfn : engine->devfn
++		};
++
++		if (wrapper > 1 || port > 7)
++			return false;
++		const uint32_t reg = id.offset + VERMEER_NBIO_SMN_OFFSET + (wrapper << 22) + (port << 12);
++		const uint32_t before = smn_read32(reg);
++		good &= link_update(wrapper, port, &id);
++		printk(BIOS_INFO, "Vermeer DXIO: port ID [%08x] %08x -> %08x\n", reg, before,
++		       smn_read32(reg));
++	}
++	return good;
++}
++
++/*
++ * What the F20c firmware of the B550 AORUS ELITE V2 does once every link is trained,
++ * from a trace of its complete boot. The masks come from two more boots of it that
++ * started with opposite bit patterns in these registers. Registers that the running
++ * vendor firmware lets us read hold the same bits.
++ */
++static bool vendor_link_tuning(void)
++{
++	static const struct vermeer_link_reg wrapper_regs[] = {
++		{ LINK_WRAPPER + 0x2c0, 0x00140000, 0x00140000 },
++		{ LINK_WRAPPER + 0x040, 0x00220000, 0x00200000 },
++		{ LINK_WRAPPER + 0x070, 0x00006000, 0x00004000 },
++		{ LINK_WRAPPER + 0x100, 0x0000c040, 0x00004040 },
++	}, port_regs[] = {
++		{ LINK_PORT_CFG + 0x058, 0x01000000, 0x01000000 },
++		{ LINK_PORT_CFG + 0x06c, 0xfff80000, 0x00000000 },
++		{ LINK_PORT_CFG + 0x080, 0x0000000f, 0x00000006 },
++		{ LINK_PORT + 0x280, 0x00800000, 0x00800000 },
++		{ LINK_PORT + 0x288, 0x00080400, 0x00080400 },
++		{ LINK_PORT + 0x2c4, 0x0000c000, 0x00004000 },
++		{ LINK_PORT + 0x2c4, 0x00000100, 0x00000100 },
++		{ LINK_PORT + 0x2d4, 0x00001000, 0x00001000 },
++		{ LINK_PORT + 0x284, 0x00000040, 0x00000040 },
++		{ LINK_PORT + 0x008, 0x00008000, 0x00008000 },
++		{ LINK_PORT_CFG + 0x088, 0x00000380, 0x00000000 },
++		{ LINK_PORT + 0x290, 0x20000000, 0x00000000 },
++		{ LINK_PORT + 0x2ec, 0x00200000, 0x00200000 },
++	};
++	const struct vermeer_dxio_board *board = mainboard_dxio_board();
++	unsigned int bad = 0;
++
++	for (unsigned int w = 0; w < 2; w++)
++		for (size_t j = 0; j < ARRAY_SIZE(wrapper_regs); j++)
++			bad += !link_update(w, 0, &wrapper_regs[j]);
++	for (size_t i = 0; i < dxio_engines; i++) {
++		const struct dxio_engine *engine = &platform->engine[i];
++		const unsigned int wrapper = engine->mac & 0xff, port = (engine->mac >> 8) & 0xff;
++
++		if (wrapper > 1 || port > 7)
++			return false;
++		for (size_t j = 0; j < ARRAY_SIZE(port_regs); j++)
++			bad += !link_update(wrapper, port, &port_regs[j]);
++		write_strap(strap_window(wrapper), 0x0ea + port * 0x61, 7);
++	}
++	for (unsigned int w = 0; w < 2; w++) {
++		write_strap(strap_window(w), 0x09a, board->subsystem_device);
++		write_strap(strap_window(w), 0x099, board->subsystem_vendor);
++	}
++	printk(bad ? BIOS_WARNING : BIOS_INFO,
++	       "Vermeer DXIO: vendor link tuning done, %u registers kept other values\n", bad);
++	return true;
++}
++
+ static uint32_t read_strap(uint32_t index, unsigned int strap)
+ {
+ 	smn_write32(index, strap - 0x20000U);
+@@ -1070,14 +1213,16 @@ static void write_gen4_probe_straps(uint32_t index, size_t engine, unsigned int
+ static bool configure_ports_before_reconfig(void)
+ {
+ 	unsigned int wrappers_done = 0;
+-	static const struct {
++	const struct {
+ 		uint16_t offset;
+ 		uint32_t clear;
+ 		uint32_t set;
+ 	} settings[] = {
+ 		{ 0x2d8, BIT(16), 0 }, { 0x374, BIT(11), 0 },
+ 		{ 0x2d8, BIT(11), 0 }, { 0x374, BIT(8), 0 },
+-		{ 0x2d8, BIT(8) | BIT(9), 0 }, { 0x374, BIT(0) | BIT(1), 0 },
++		{ 0x2d8, BIT(8) | BIT(9),
++		  vendor_tuning() ? BIT(8) | BIT(9) : 0 },
++		{ 0x374, BIT(0) | BIT(1), 0 },
+ 		{ 0x390, BIT(13), BIT(13) },
+ 	};
+ 	/* Validate all windows and register addresses before the first write. */
+@@ -1112,7 +1257,7 @@ static bool configure_ports_before_reconfig(void)
+ 		static const uint8_t stock_eq[] = { 3, 3, 7, 7, 7, 5 };
+ 		for (unsigned int strap = 0x9f; strap <= 0xa4; strap++) {
+ 			smn_write32(index, strap - 0x20000U);
+-			smn_write32(index + 4, CONFIG(VERMEER_PCIE_STOCK_STRAPS) ?
++			smn_write32(index + 4, stock_straps() ?
+ 				    stock_eq[strap - 0x9f] : 0);
+ 		}
+ 		for (size_t j = 0; j < ARRAY_SIZE(settings); j++) {
+@@ -1134,7 +1279,7 @@ static bool configure_ports_before_reconfig(void)
+ 		}
+ 		/* SPC Gen3 field: stock writes 1 (emulated with real PCDs), not 0. */
+ 		smn_write32(index, 0xf9 + port * 0x61 - 0x20000U);
+-		smn_write32(index + 4, CONFIG(VERMEER_PCIE_STOCK_STRAPS) ? 1 : 0);
++		smn_write32(index + 4, stock_straps() ? 1 : 0);
+ 		if (CONFIG(VERMEER_PCIE_TLS_STRAP) && i != 2)
+ 			write_tls_strap(index, i, port);
+ 		if (CONFIG(VERMEER_PCIE_GEN4_STRAP_PROBE) && i != 2)
+@@ -1142,7 +1287,7 @@ static bool configure_ports_before_reconfig(void)
+ 		if (CONFIG(VERMEER_PCIE_STRAP_DUMP))
+ 			printk(BIOS_INFO, "Vermeer strap e%zu 09f readback %08x\n", i,
+ 			       read_strap(index, 0x9f));
+-		if (CONFIG(VERMEER_PCIE_STOCK_STRAPS) && !(wrappers_done & BIT(wrapper))) {
++		if (stock_straps() && !(wrappers_done & BIT(wrapper))) {
+ 			wrappers_done |= BIT(wrapper);
+ 			write_stock_wrapper_straps(index, wrapper);
+ 		}
+@@ -1266,6 +1411,11 @@ static bool release_port_training(void)
+ 				   i, regs[i], after, expected);
+ 			if (after != expected)
+ 				return false;
++			if (vendor_tuning()) {
++				const unsigned int port = (platform->engine[i].mac >> 8) & 0xff;
++				write_strap(strap_window(wrapper), 0x12f + port * 0x61, 0);
++				write_strap(strap_window(wrapper), 0x130 + port * 0x61, 0);
++			}
+ 		}
+ 		if (!configure_wrapper_training(wrapper))
+ 			return false;
+@@ -1290,6 +1440,10 @@ void vermeer_dxio_init(void)
+ 		dxio_printk(BIOS_ERR, "Vermeer DXIO: unsupported CPU, skipping native experiment\n");
+ 		return;
+ 	}
++	if (CONFIG(VERMEER_BOARD_LINK_HOOKS))
++		mainboard_before_links();
++	if (vendor_tuning())
++		dxio_request(0x2d, 0, 0, 0, 0, 0, NULL);
+ 	if (!dxio_request(0x13, 0, 0, 0, 0, 0, &result) ||
+ 	    result.msg[0] != 3 || result.msg[1] != 0x301) {
+ 		dxio_printk(BIOS_ERR, "Vermeer DXIO: expected firmware interface 3.1\n");
+@@ -1300,9 +1454,14 @@ void vermeer_dxio_init(void)
+ 	build_platform();
+ 	if (!initialize_board_pads() || !configure_wrapper_base_policy())
+ 		goto failed;
+-	dxio_printk(BIOS_INFO, "Vermeer DXIO: GPU max speed %u (link word 0x%08x), NVMe max speed %u (link word 0x%08x) before START; chipset early Gen1\n",
+-		    CONFIG_VERMEER_PCIE_GPU_MAX_SPEED, (unsigned int)platform->engine[0].link,
+-		    CONFIG_VERMEER_PCIE_MAX_SPEED, (unsigned int)platform->engine[1].link);
++	if (CONFIG(VERMEER_PCIE_STOCK_DESCRIPTOR))
++		dxio_printk(BIOS_INFO, "Vermeer DXIO: link words of the stock firmware, GPU 0x%08x, NVMe 0x%08x; chipset early Gen1\n",
++			    (unsigned int)platform->engine[0].link,
++			    (unsigned int)platform->engine[1].link);
++	else
++		dxio_printk(BIOS_INFO, "Vermeer DXIO: GPU max speed %u (link word 0x%08x), NVMe max speed %u (link word 0x%08x) before START; chipset early Gen1\n",
++			    CONFIG_VERMEER_PCIE_GPU_MAX_SPEED, (unsigned int)platform->engine[0].link,
++			    CONFIG_VERMEER_PCIE_MAX_SPEED, (unsigned int)platform->engine[1].link);
+ 	dxio_printk(BIOS_INFO, "Vermeer DXIO: 1.J5 wrapper-after-reconfig policy enabled\n");
+ 	dxio_printk(BIOS_INFO, "Vermeer DXIO: 1.J5 initial mailbox policy enabled\n");
+ 	dxio_printk(BIOS_INFO, "Vermeer DXIO: stock descriptor and chipset early-training path enabled\n");
+@@ -1396,6 +1555,17 @@ void vermeer_dxio_init(void)
+ 					   i, training, training == 14 && (engine->link & 1) ? "success" : "failed");
+ 			}
+ 			dump_request_history();
++			if (CONFIG(VERMEER_BOARD_LINK_HOOKS)) {
++				mainboard_links_trained();
++				if (!set_port_ids())
++					printk(BIOS_WARNING, "Vermeer DXIO: port ID refused\n");
++			}
++			if (vendor_tuning()) {
++				vendor_link_tuning();
++				/* Parameter 0x22, then the chipset link explicitly at Gen1. */
++				command(0x3a, 0x22, 0, 0x303, 1, 0);
++				vermeer_dxio_set_chipset_speed(1);
++			}
+ 			dxio_printk(BIOS_INFO, "Vermeer DXIO: firmware event sequence finished; inspect link status\n");
+ 			return;
+ 		}
+diff --git a/src/soc/amd/vermeer/fch.c b/src/soc/amd/vermeer/fch.c
+index 2a75456a..a62b8040 100644
+--- a/src/soc/amd/vermeer/fch.c
++++ b/src/soc/amd/vermeer/fch.c
+@@ -108,18 +108,18 @@ static void fch_init_acpi_ports(void)
+ 		pm_write16(PM_ACPI_SMI_CMD, APM_CNT);
+ 		configure_smi(SMITYPE_SMI_CMD_PORT, SMI_MODE_SMI);
+ 
+-		/* SMI on SlpTyp requires sending SMI before completion
+-		   response of the I/O write. */
++		/*
++		 * No SMI on SlpTyp: its handler asks the SMU to enter the sleep state with
++		 * Cezanne's message 0x0b, which never happens on a 5950X, and the machine
++		 * hangs in SMM. The vendor firmware (F20c, FchHuashanSmmInit) sets these
++		 * registers instead, and the FCH enters S4/S5 by itself.
++		 */
++		configure_smi(SMITYPE_SLP_TYP, SMI_MODE_DISABLE);
+ 		reg = pm_read32(PM_PCI_CTRL);
+-		reg |= FORCE_SLPSTATE_RETRY;
++		reg &= ~FORCE_SLPSTATE_RETRY;
++		reg |= FORCE_STPCLK_RETRY;
+ 		pm_write32(PM_PCI_CTRL, reg);
+-
+-		/* Disable SlpTyp feature */
+-		reg = pm_read8(PM_RST_CTRL1);
+-		reg &= ~SLPTYPE_CONTROL_EN;
+-		pm_write8(PM_RST_CTRL1, reg);
+-
+-		configure_smi(SMITYPE_SLP_TYP, SMI_MODE_SMI);
++		pm_write8(PM_RST_CTRL1, pm_read8(PM_RST_CTRL1) | SLPTYPE_CONTROL_EN);
+ 	} else {
+ 		pm_write16(PM_ACPI_SMI_CMD, 0);
+ 	}
+diff --git a/src/soc/amd/vermeer/flash_log.c b/src/soc/amd/vermeer/flash_log.c
+index 40f35ec6..94343de4 100644
+--- a/src/soc/amd/vermeer/flash_log.c
++++ b/src/soc/amd/vermeer/flash_log.c
+@@ -18,6 +18,8 @@
+ #include <timer.h>
+ #include <types.h>
+ 
++#include <soc/flash_log.h>
++
+ #define CMD_WREN	0x06
+ #define CMD_RDSR	0x05
+ #define CMD_READ4B	0x13
+@@ -33,6 +35,11 @@ static uint8_t line[CHUNK];
+ static size_t line_len;
+ static bool ready, busy;
+ 
++/* A full log cannot show where a start stops, so the mainboard may count its lines. */
++__weak void mainboard_unlogged_line(void)
++{
++}
++
+ static int xfer(const void *tx, size_t tx_len, void *rx, size_t rx_len)
+ {
+ 	struct spi_op ops[] = {
+@@ -93,11 +100,17 @@ void flashconsole_init(void)
+ 
+ 	ready = false;
+ 	line_len = 0;
+-	if (fmap_locate_area("CONSOLE", &region) ||
+-	    spi_setup_slave(CONFIG_BOOT_DEVICE_SPI_FLASH_BUS, 0, &slave))
++	if (spi_setup_slave(CONFIG_BOOT_DEVICE_SPI_FLASH_BUS, 0, &slave))
+ 		return;
+-	log_start = CONFIG_VERMEER_FLASH_LOG_BANK + region_offset(&region);
+-	log_end = log_start + region_sz(&region);
++	if (CONFIG_VERMEER_FLASH_LOG_FIXED_BASE) {
++		log_start = CONFIG_VERMEER_FLASH_LOG_FIXED_BASE;
++		log_end = log_start + CONFIG_CONSOLE_SPI_FLASH_BUFFER_SIZE;
++	} else {
++		if (fmap_locate_area("CONSOLE", &region))
++			return;
++		log_start = CONFIG_VERMEER_FLASH_LOG_BANK + region_offset(&region);
++		log_end = log_start + region_sz(&region);
++	}
+ 
+ 	/* Append after earlier boots: continue at the first completely erased chunk. */
+ 	for (log_pos = log_start; log_pos < log_end; log_pos += CHUNK) {
+@@ -133,6 +146,8 @@ void flashconsole_tx_flush(void)
+ 
+ void flashconsole_tx_byte(unsigned char c)
+ {
++	if (!ready && !busy && c == '\n')
++		mainboard_unlogged_line();
+ 	if (!ready || busy || c == 0xff)
+ 		return;
+ 	line[line_len++] = c;
+diff --git a/src/soc/amd/vermeer/include/soc/dxio_board.h b/src/soc/amd/vermeer/include/soc/dxio_board.h
+index 40dc66df..782c3664 100644
+--- a/src/soc/amd/vermeer/include/soc/dxio_board.h
++++ b/src/soc/amd/vermeer/include/soc/dxio_board.h
+@@ -5,6 +5,8 @@
+ 
+ #include <types.h>
+ 
++struct device;
++
+ /* One record of the vendor's CPM GPIO tables ($A10, $A19). */
+ struct vermeer_cpm_pad {
+ 	uint16_t pin;
+@@ -39,6 +41,29 @@ struct vermeer_dxio_board {
+ 	size_t num_resets;
+ };
+ 
++/*
++ * Vendor link tuning (VERMEER_PCIE_VENDOR_TUNING). Each entry is a masked write to
++ * the SMN bank of a wrapper or port; the offsets are below.
++ */
++struct vermeer_link_reg {
++	uint32_t offset, mask, value;
++};
++#define LINK_WRAPPER	0x11180000	/* PCIe core, one per wrapper */
++#define LINK_PORT	0x11140000	/* one per wrapper and port */
++#define LINK_PORT_CFG	0x11100000	/* root port configuration space */
++
++/* VERMEER_BOARD_LINK_HOOKS: before the first request and after the last event. */
++void mainboard_before_links(void);
++void mainboard_links_trained(void);
++/* True to use the link settings of VERMEER_PCIE_VENDOR_TUNING in this start. */
++bool mainboard_vendor_links(void);
++/* True if the chipset link will be raised later. Its descriptor then gets misc word 7. */
++bool mainboard_chipset_link_rises(void);
++/* The chipset link is up at Gen1; true if it may now be raised. */
++bool mainboard_chipset_link_ready(struct device *bridge);
++/* The chipset link was to be raised, but is still at Gen1. */
++void mainboard_chipset_link_slow(struct device *bridge);
++
+ /* The default describes the MSI MS-7B86 and MS-7C02. */
+ const struct vermeer_dxio_board *mainboard_dxio_board(void);
+ 
+diff --git a/src/soc/amd/vermeer/include/soc/flash_log.h b/src/soc/amd/vermeer/include/soc/flash_log.h
+new file mode 100644
+index 00000000..ddb2c4d4
+--- /dev/null
++++ b/src/soc/amd/vermeer/include/soc/flash_log.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef AMD_VERMEER_FLASH_LOG_H
++#define AMD_VERMEER_FLASH_LOG_H
++
++/* Called for every console line that the full flash log does not take. */
++void mainboard_unlogged_line(void);
++
++#endif
+diff --git a/src/soc/amd/vermeer/io_init.c b/src/soc/amd/vermeer/io_init.c
+index 285f3b0e..db19c83d 100644
+--- a/src/soc/amd/vermeer/io_init.c
++++ b/src/soc/amd/vermeer/io_init.c
+@@ -157,6 +157,16 @@ void vermeer_nbio_set_top_of_memory(void)
+ 		       smn_read32(ioa), read32p(GNB_IO_APIC_ADDR + 0x10));
+ 	}
+ 
++	if (CONFIG(VERMEER_SMU_WINDOW)) {
++		/* Address, enable, lock. The domain reserves the range from this register. */
++		const uint32_t smu = VERMEER_IOHC_MISC_SMN_BASE + 0x2e8;
++		smn_write32(smu + 4, 0);
++		smn_write32(smu, 0xfd000000);
++		smn_write32(smu, 0xfd000001);
++		smn_write32(smu, 0xfd000003);
++		printk(BIOS_INFO, "Vermeer NBIO: SMU window %08x\n", smn_read32(smu));
++	}
++
+ 	if (CONFIG(VERMEER_PSP_SMU_BARS)) {
+ 		/*
+ 		 * Stock order (emulated with these registers starting at 0, 2026-11-04):
+@@ -820,9 +830,13 @@ void vermeer_check_external_links(void)
+ 				log_training_history(dev, "after Gen1 retrain");
+ 			}
+ 		}
+-		if (CONFIG(VERMEER_PCIE_SMU_SPEED_EXPERIMENT) &&
+-		    dev->path.pci.devfn == chipset_devfn && link_ready(status, linkcap))
++		if ((CONFIG(VERMEER_PCIE_SMU_SPEED_EXPERIMENT) || CONFIG(VERMEER_BOARD_LINK_HOOKS)) &&
++		    dev->path.pci.devfn == chipset_devfn && link_ready(status, linkcap) &&
++		    (!CONFIG(VERMEER_BOARD_LINK_HOOKS) || mainboard_chipset_link_ready(dev))) {
+ 			status = chipset_smu_speed_experiment(dev, cap, linkcap);
++			if (CONFIG(VERMEER_BOARD_LINK_HOOKS) && (status & 0xf) == 1)
++				mainboard_chipset_link_slow(dev);
++		}
+ 		/* Post-training speed rise on the endpoints (stock ESM path). */
+ 		if (CONFIG(VERMEER_PCIE_SMU_ENDPOINT_SPEED) && link_ready(status, linkcap) &&
+ 		    (dev->path.pci.devfn == PCI_DEVFN(3, 1) ||
+diff --git a/src/soc/amd/vermeer/root_complex.c b/src/soc/amd/vermeer/root_complex.c
+index 4c67b8fb..b6f6cc23 100644
+--- a/src/soc/amd/vermeer/root_complex.c
++++ b/src/soc/amd/vermeer/root_complex.c
+@@ -84,6 +84,11 @@ __weak bool vermeer_above_4g_window(void)
+ 	return false;
+ }
+ 
++static uint64_t end_of_dram(void)
++{
++	return MAX(get_top_of_mem_above_4gb(), 4ull * GiB);
++}
++
+ /* ABL initializes DRAM and config-space routing, but leaves PCI windows disabled. */
+ void vermeer_init_pci_windows(struct device *domain)
+ {
+@@ -140,7 +145,10 @@ void vermeer_init_pci_windows(struct device *domain)
+ 			{ 0xf8000000, 0xfebfffff },
+ 			{ 0xfed00000, 0xfed0ffff },
+ 			/* Stock's fourth window. Only large BARs are placed in it. */
+-			{ 0x10000000000ull, 0x7fcffffffffull },
++			{ CONFIG(VERMEER_HIGH_WINDOW_AFTER_DRAM) ? end_of_dram() :
++			  0x10000000000ull,
++			  CONFIG(VERMEER_HIGH_WINDOW_AFTER_DRAM) ? 0x7fffffffffull :
++			  0x7fcffffffffull },
+ 		};
+ 		const size_t windows = ARRAY_SIZE(win) - (vermeer_above_4g_window() ? 0 : 1);
+ 		union df_mmio_control ctrl = { .re = 1, .we = 1, .dst_fabric_id = fabric_id };
+diff --git a/src/soc/amd/vermeer/smi_selftest.c b/src/soc/amd/vermeer/smi_selftest.c
+index 3f9a1465..c4accd7c 100644
+--- a/src/soc/amd/vermeer/smi_selftest.c
++++ b/src/soc/amd/vermeer/smi_selftest.c
+@@ -150,7 +150,8 @@ static void smi_prepare_fch(void *unused)
+ 		 * FCH PM bytes stock writes and coreboot does not (emulated stock boot):
+ 		 * FchHuashanPei 0x08 |= 14 and 0x0a |= 10; FchHuashanDxe 0x76/0x77/0xba/0xbc;
+ 		 * FchHuashanSmmInit 0x70 = 01, 0xbb = 00, 0xed = 00, 0x77 = 09, 0xd3 = 00.
+-		 * Stock final PM 0x0b is 02 (FORCE_STPCLK_RETRY, bit 24, clear); ours 03.
++		 * Stock runs with PM 0x0b = 02 and changes it to 01 in its sleep handler. We
++		 * have no such handler (fch.c), so it has to be 01 from the start.
+ 		 */
+ 		/*
+ 		 * FchHuashanSmmInit only changes single bits of 0xbb, 0xed, 0x77 and 0xd3
+@@ -160,7 +161,7 @@ static void smi_prepare_fch(void *unused)
+ 		 */
+ 		const bool masked = CONFIG(VERMEER_FCH_PM_STOCK_MASKED);
+ 		const struct { uint8_t reg, and, or; } pm[] = {
+-			{ 0x08, 0xff, 0x14 }, { 0x0a, 0xff, 0x10 }, { 0x0b, 0xfe, 0x00 },
++			{ 0x08, 0xff, 0x14 }, { 0x0a, 0xff, 0x10 }, { 0x0b, 0xfc, 0x01 },
+ 			{ 0x76, 0x00, 0x06 }, { 0xba, 0x00, 0x09 }, { 0xbc, 0x00, 0x02 },
+ 			{ 0x70, 0x00, 0x01 },
+ 			{ 0xbb, masked ? 0xbf : 0x00, 0x00 },

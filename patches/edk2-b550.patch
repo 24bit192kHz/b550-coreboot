@@ -1,0 +1,929 @@
+diff --git a/MdeModulePkg/Bus/Pci/XhciDxe/Xhci.c b/MdeModulePkg/Bus/Pci/XhciDxe/Xhci.c
+index 1ef3587..aba8904 100644
+--- a/MdeModulePkg/Bus/Pci/XhciDxe/Xhci.c
++++ b/MdeModulePkg/Bus/Pci/XhciDxe/Xhci.c
+@@ -2090,6 +2090,18 @@ XhcDriverBindingStart (
+     goto FREE_POOL;
+   }
+ 
++  //
++  // A controller that is not ready after its reset (such as AMD's chipset xHCI without its
++  // firmware) would cost a 10 second timeout per command and port. Leave it alone.
++  //
++  if (!XhcIsHalt (Xhc) ||
++      EFI_ERROR (XhcWaitOpRegBit (Xhc, XHC_USBSTS_OFFSET, XHC_USBSTS_CNR, FALSE, XHC_RESET_TIMEOUT)))
++  {
++    DEBUG ((DEBUG_ERROR, "%a: controller not ready, not used\n", __func__));
++    Status = EFI_DEVICE_ERROR;
++    goto FREE_POOL;
++  }
++
+   ASSERT (XhcIsHalt (Xhc));
+ 
+   //
+diff --git a/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c b/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
+index e7b3d0b..8723b0b 100644
+--- a/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
++++ b/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
+@@ -7,6 +7,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
+ #include "DxeMain.h"
++#include <Library/B550Crumb.h>
+ 
+ //
+ // DXE Core Global Variables for Protocols from PEI
+@@ -806,6 +807,7 @@ CoreExitBootServices (
+   }
+ 
+   gMemoryMapTerminated = TRUE;
++  B550Crumb (B550UefiExitBoot);
+ 
+   //
+   // Notify other drivers that we are exiting boot services.
+diff --git a/MdeModulePkg/Core/Dxe/Hand/DriverSupport.c b/MdeModulePkg/Core/Dxe/Hand/DriverSupport.c
+index 64d7474..895f8ae 100644
+--- a/MdeModulePkg/Core/Dxe/Hand/DriverSupport.c
++++ b/MdeModulePkg/Core/Dxe/Hand/DriverSupport.c
+@@ -8,6 +8,69 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include "DxeMain.h"
+ #include "Handle.h"
++#include <Library/B550Crumb.h>
++
++/**
++  Read the first two bytes of a driver's file GUID. FFFFh for a driver from somewhere else.
++**/
++STATIC
++UINT16
++B550DriverId (
++  IN EFI_DRIVER_BINDING_PROTOCOL  *DriverBinding
++  )
++{
++  EFI_LOADED_IMAGE_PROTOCOL  *Image;
++
++  if (EFI_ERROR (CoreHandleProtocol (DriverBinding->ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Image)) ||
++      (Image->FilePath == NULL) || (DevicePathType (Image->FilePath) != MEDIA_DEVICE_PATH) ||
++      (DevicePathSubType (Image->FilePath) != MEDIA_PIWG_FW_FILE_DP))
++  {
++    return 0xFFFF;
++  }
++
++  return (UINT16)((MEDIA_FW_VOL_FILEPATH_DEVICE_PATH *)Image->FilePath)->FvFileName.Data1;
++}
++
++/**
++  Note in CMOS which driver is about to start on which device, see B550Crumb.h.
++**/
++STATIC
++VOID
++B550NoteStart (
++  IN EFI_DRIVER_BINDING_PROTOCOL  *DriverBinding,
++  IN EFI_HANDLE                   ControllerHandle
++  )
++{
++  STATIC UINT8              Count;
++  EFI_DEVICE_PATH_PROTOCOL  *Node;
++  UINT16                    Id;
++  UINT8                     First;
++  UINT8                     Last;
++  UINT8                     Slot;
++
++  First = 0xFF;
++  Last  = 0xFF;
++  if (!EFI_ERROR (CoreHandleProtocol (ControllerHandle, &gEfiDevicePathProtocolGuid, (VOID **)&Node))) {
++    for ( ; !IsDevicePathEnd (Node); Node = NextDevicePathNode (Node)) {
++      if ((DevicePathType (Node) == HARDWARE_DEVICE_PATH) && (DevicePathSubType (Node) == HW_PCI_DP)) {
++        Slot = (UINT8)(((PCI_DEVICE_PATH *)Node)->Device << 3 | ((PCI_DEVICE_PATH *)Node)->Function);
++        Last = Slot;
++        if (First == 0xFF) {
++          First = Slot;
++        }
++      }
++    }
++  }
++
++  Id = B550DriverId (DriverBinding);
++  B550Detail (B550_DETAIL_MAGIC, B550_DETAIL_MAGIC_UEFI);
++  B550Detail (B550_DETAIL_COUNT, ++Count);
++  B550Detail (B550_DETAIL_DRIVER, (UINT8)Id);
++  B550Detail (B550_DETAIL_DRIVER + 1, (UINT8)(Id >> 8));
++  B550Detail (B550_DETAIL_DEVICE, First);
++  B550Detail (B550_DETAIL_DEVICE + 1, Last);
++  B550Detail (B550_DETAIL_STATE, 1);
++}
+ 
+ //
+ // Driver Support Functions
+@@ -640,11 +703,13 @@ CoreConnectSingleController (
+       if (SortedDriverBindingProtocols[Index] != NULL) {
+         DriverBinding = SortedDriverBindingProtocols[Index];
+         PERF_DRIVER_BINDING_SUPPORT_BEGIN (DriverBinding->DriverBindingHandle, ControllerHandle);
++        B550Detail (B550_DETAIL_SUPPORTED, (UINT8)B550DriverId (DriverBinding));
+         Status = DriverBinding->Supported (
+                                   DriverBinding,
+                                   ControllerHandle,
+                                   RemainingDevicePath
+                                   );
++        B550Detail (B550_DETAIL_SUPPORTED, 0);
+         PERF_DRIVER_BINDING_SUPPORT_END (DriverBinding->DriverBindingHandle, ControllerHandle);
+         if (!EFI_ERROR (Status)) {
+           SortedDriverBindingProtocols[Index] = NULL;
+@@ -655,11 +720,13 @@ CoreConnectSingleController (
+           // on ControllerHandle.
+           //
+           PERF_DRIVER_BINDING_START_BEGIN (DriverBinding->DriverBindingHandle, ControllerHandle);
++          B550NoteStart (DriverBinding, ControllerHandle);
+           Status = DriverBinding->Start (
+                                     DriverBinding,
+                                     ControllerHandle,
+                                     RemainingDevicePath
+                                     );
++          B550Detail (B550_DETAIL_STATE, 2);
+           PERF_DRIVER_BINDING_START_END (DriverBinding->DriverBindingHandle, ControllerHandle);
+ 
+           if (!EFI_ERROR (Status)) {
+diff --git a/MdePkg/Include/Library/B550Crumb.h b/MdePkg/Include/Library/B550Crumb.h
+new file mode 100644
+index 0000000..60aa3a0
+--- /dev/null
++++ b/MdePkg/Include/Library/B550Crumb.h
+@@ -0,0 +1,124 @@
++/** @file
++  Progress marks for the Gigabyte B550 AORUS ELITE V2, which has no serial header in use.
++
++  CMOS bank 1 (ports 72h/73h, battery backed) keeps them over a reset, so they can be
++  read after the vendor firmware has booted again. coreboot clears both bytes in its
++  bootblock and uses the rest of the bank, see crumbs.c in the coreboot mainboard.
++    ECh  how far UEFI got, one bit per B550_UEFI_MARK
++    EDh  last mark number + 1
++  From the driver core on, the bytes of coreboot's POST code ring tell where a hang is:
++    F2h  CCh: the bytes below are from UEFI
++    F3h  drivers started so far (low byte)
++    F4h, F5h  the driver: first two bytes of its file GUID, FFFFh = not from our image
++    F6h  1 = its Start() is running, 2 = it has returned
++    F7h, F8h  the device: first and last PCI device path node (device << 3 | function), FFh = none
++    F9h  first byte of the file GUID of the driver whose Supported() is running, 0 = none
++    FAh  seconds counted by the timer interrupt (low byte)
++    FBh  step of the boot manager
++  From the first boot entry on (FBh = 10h + number of the attempt) the timer interrupt
++  notes once per second where the interrupted code is, so F3h-FFh have another meaning:
++    F3h        program that was interrupted: B550_MODULE_ID of a driver, FEh = driver of an
++               add-in card, FFh = boot loader, 0 = unknown
++    F4h, F5h   its address in there, low 16 bits
++    F6h        next other program on the stack, F7h, F8h: return address in there
++    F9h        third program on the stack
++    FAh, FBh   seconds and step as before
++    FCh-FEh    innermost address inside the boot loader (offset in its image), 0 = none
++    FFh        task priority level / 4 in the high nibble, number of loaded programs of
++               type "application" in the low one
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#ifndef B550_CRUMB_H_
++#define B550_CRUMB_H_
++
++typedef enum {
++  B550UefiEntry,        // payload entry reached
++  B550UefiDxe,          // handing off to the DXE core
++  B550UefiTimer,        // timer driver running
++  B550UefiBds,          // boot device selection started
++  B550UefiConsole,      // consoles connected, screen should be on
++  B550UefiReadyToBoot,  // a boot option is being started
++  B550UefiExitBoot,     // the OS loader has taken over (ExitBootServices succeeded)
++  B550UefiNoBoot        // nothing could be booted
++} B550_UEFI_MARK;
++
++STATIC
++inline
++VOID
++B550Crumb (
++  IN B550_UEFI_MARK  Mark
++  )
++{
++  UINT8  Value;
++  UINTN  Flags;
++
++  __asm__ __volatile__ ("pushf; pop %0; cli" : "=r" (Flags) :: "memory");
++  __asm__ __volatile__ ("outb %b0, $0x72" :: "a" ((UINT8)0xEC));
++  __asm__ __volatile__ ("inb $0x73, %b0" : "=a" (Value));
++  Value |= (UINT8)(1 << Mark);
++  __asm__ __volatile__ ("outb %b0, $0x73" :: "a" (Value));
++  __asm__ __volatile__ ("outb %b0, $0x72" :: "a" ((UINT8)0xED));
++  __asm__ __volatile__ ("outb %b0, $0x73" :: "a" ((UINT8)(Mark + 1)));
++  __asm__ __volatile__ ("outb %b0, $0x80" :: "a" ((UINT8)(0xD0 + Mark)));
++  __asm__ __volatile__ ("push %0; popf" :: "r" (Flags) : "memory", "cc");
++}
++
++#define B550_DETAIL_MAGIC       0xF2
++#define B550_DETAIL_MAGIC_UEFI  0xCC
++#define B550_DETAIL_COUNT       0xF3
++#define B550_DETAIL_DRIVER      0xF4
++#define B550_DETAIL_STATE       0xF6
++#define B550_DETAIL_DEVICE      0xF7
++#define B550_DETAIL_SUPPORTED   0xF9
++#define B550_DETAIL_SECONDS     0xFA
++#define B550_DETAIL_STEP        0xFB
++#define B550_DETAIL_STEP_BOOT   0x10
++#define B550_DETAIL_LOADER      0xFC
++#define B550_DETAIL_LEVEL       0xFF
++
++// One byte for each driver in our image, without collisions. tools/read_crumbs.py has the names.
++#define B550_MODULE_ID(Guid)  ((UINT8)((UINT8)(Guid)->Data1 * 33 + (UINT8)((Guid)->Data1 >> 8) * 241 + (UINT8)((Guid)->Data1 >> 16)))
++#define B550_MODULE_DXE_CORE  0x1C
++
++STATIC
++inline
++VOID
++B550Note (
++  IN UINT8  Index,
++  IN UINT8  Value
++  )
++{
++  UINTN  Flags;
++
++  __asm__ __volatile__ ("pushf; pop %0; cli" : "=r" (Flags) :: "memory");
++  __asm__ __volatile__ ("outb %b0, $0x72" :: "a" (Index));
++  __asm__ __volatile__ ("outb %b0, $0x73" :: "a" (Value));
++  __asm__ __volatile__ ("push %0; popf" :: "r" (Flags) : "memory", "cc");
++}
++
++//
++// Marks of the driver core. They stop when the first boot entry is started, see above.
++//
++STATIC
++inline
++VOID
++B550Detail (
++  IN UINT8  Index,
++  IN UINT8  Value
++  )
++{
++  UINT8  Step;
++  UINTN  Flags;
++
++  __asm__ __volatile__ ("pushf; pop %0; cli" : "=r" (Flags) :: "memory");
++  __asm__ __volatile__ ("outb %b0, $0x72" :: "a" ((UINT8)B550_DETAIL_STEP));
++  __asm__ __volatile__ ("inb $0x73, %b0" : "=a" (Step));
++  __asm__ __volatile__ ("push %0; popf" :: "r" (Flags) : "memory", "cc");
++  if ((Step & 0xF0) != B550_DETAIL_STEP_BOOT) {
++    B550Note (Index, Value);
++  }
++}
++
++#endif
+diff --git a/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.c b/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.c
+index 67f4dcd..9c7d8fa 100644
+--- a/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.c
++++ b/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.c
+@@ -10,6 +10,17 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include <Library/NestedInterruptTplLib.h>
+ 
++#include <Library/B550Crumb.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/IoLib.h>
++#include <Library/TimerLib.h>
++#include <Guid/IdleLoopEvent.h>
++#include <Guid/DebugImageInfoTable.h>
++#include <Library/UefiLib.h>
++#include <Protocol/LoadedImage.h>
++#include <Pi/PiFirmwareFile.h>
++#include <Protocol/DevicePath.h>
++
+ #include "LocalApicTimerDxe.h"
+ 
+ //
+@@ -43,10 +54,186 @@ EFI_TIMER_NOTIFY  mTimerNotifyFunction;
+ //
+ volatile UINT64  mTimerPeriod = 0;
+ 
++//
++// Timer interrupts taken so far, watched by the polled fallback below
++//
++STATIC volatile UINT64  mTicks;
++
+ //
+ // Worker Functions
+ //
+ 
++STATIC EFI_DEBUG_IMAGE_INFO_TABLE_HEADER  *mImages;
++
++/**
++  Find the program that holds an address.
++
++  @param  Address  The address.
++  @param  Offset   The address inside the program.
++  @return One byte for the program, see B550Crumb.h, 0 when there is none.
++**/
++STATIC
++UINT8
++B550FindImage (
++  IN  UINTN  Address,
++  OUT UINTN  *Offset
++  )
++{
++  EFI_DEBUG_IMAGE_INFO_NORMAL        *Entry;
++  EFI_LOADED_IMAGE_PROTOCOL          *Image;
++  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH  *Node;
++  UINT32                             Seen;
++  UINT32                             Index;
++
++  for (Index = 0, Seen = 0; Seen < mImages->TableSize && Index < 512; Index++) {
++    Entry = mImages->EfiDebugImageInfoTable[Index].NormalImage;
++    if (Entry == NULL) {
++      continue;
++    }
++
++    Seen++;
++    Image = Entry->LoadedImageProtocolInstance;
++    if ((Entry->ImageInfoType != EFI_DEBUG_IMAGE_INFO_TYPE_NORMAL) || (Image == NULL) ||
++        (Address - (UINTN)Image->ImageBase >= Image->ImageSize))
++    {
++      continue;
++    }
++
++    *Offset = Address - (UINTN)Image->ImageBase;
++    Node    = (MEDIA_FW_VOL_FILEPATH_DEVICE_PATH *)Image->FilePath;
++    if (Node == NULL) {
++      return B550_MODULE_DXE_CORE;
++    }
++
++    if ((Node->Header.Type == MEDIA_DEVICE_PATH) && (Node->Header.SubType == MEDIA_PIWG_FW_FILE_DP)) {
++      return B550_MODULE_ID (&Node->FvFileName);
++    }
++
++    return Image->ImageCodeType == EfiLoaderCode ? 0xFF : 0xFE;
++  }
++
++  return 0;
++}
++
++/**
++  Tell a return address from other values on the stack: the instruction before it is a call.
++
++  @param  Address  An address inside a program, at least 8 bytes behind its start.
++**/
++STATIC
++BOOLEAN
++B550IsReturnAddress (
++  IN UINTN  Address
++  )
++{
++  CONST UINT8  *Code;
++  UINTN        Length;
++
++  Code = (CONST UINT8 *)Address;
++  if (Code[-5] == 0xE8) {
++    return TRUE;
++  }
++
++  for (Length = 2; Length <= 7; Length++) {
++    if ((Length != 5) && (Code[-(INTN)Length] == 0xFF) && ((Code[1 - (INTN)Length] & 0x38) == 0x10)) {
++      return TRUE;
++    }
++  }
++
++  return FALSE;
++}
++
++/**
++  Note in CMOS where the interrupted code is, once a boot entry is running: a boot loader that
++  waits forever for something leaves no other trace.
++
++  @param  Rip    The interrupted instruction.
++  @param  Stack  The stack pointer at that moment.
++  @param  Tpl    The task priority level at that moment.
++**/
++STATIC
++VOID
++B550Sample (
++  IN UINTN    Rip,
++  IN UINTN    *Stack,
++  IN EFI_TPL  Tpl
++  )
++{
++  UINT8   Step;
++  UINT8   Id[3];
++  UINT8   Found;
++  UINT8   Applications;
++  UINT32  Seen;
++  UINT32  Index;
++  UINTN   Offset;
++  UINTN   Address[3];
++  UINTN   Loader;
++
++  IoWrite8 (0x72, B550_DETAIL_STEP);
++  Step = IoRead8 (0x73);
++  if ((Step & 0xF0) != B550_DETAIL_STEP_BOOT) {
++    return;
++  }
++
++  if ((mImages == NULL) && EFI_ERROR (EfiGetSystemConfigurationTable (&gEfiDebugImageInfoTableGuid, (VOID **)&mImages))) {
++    return;
++  }
++
++  if ((mImages->UpdateStatus & EFI_DEBUG_IMAGE_INFO_UPDATE_IN_PROGRESS) != 0) {
++    return;
++  }
++
++  ZeroMem (Id, sizeof (Id));
++  ZeroMem (Address, sizeof (Address));
++  Id[0]  = B550FindImage (Rip, &Address[0]);
++  Loader = Id[0] == 0xFF ? Address[0] : 0;
++  for (Index = 0; Index < 1024 && (Loader == 0 || Id[2] == 0); Index++) {
++    Found = B550FindImage (Stack[Index], &Offset);
++    if ((Found == 0) || (Offset < 0x200) || !B550IsReturnAddress (Stack[Index])) {
++      continue;
++    }
++
++    if ((Found == 0xFF) && (Loader == 0)) {
++      Loader = Offset;
++    }
++
++    if (Found == Id[0]) {
++      continue;
++    }
++
++    if (Id[1] == 0) {
++      Id[1]      = Found;
++      Address[1] = Offset;
++    } else if ((Id[2] == 0) && (Found != Id[1])) {
++      Id[2] = Found;
++    }
++  }
++
++  Applications = 0;
++  for (Index = 0, Seen = 0; Seen < mImages->TableSize && Index < 512; Index++) {
++    if (mImages->EfiDebugImageInfoTable[Index].NormalImage != NULL) {
++      Seen++;
++      if ((mImages->EfiDebugImageInfoTable[Index].NormalImage->LoadedImageProtocolInstance != NULL) &&
++          (mImages->EfiDebugImageInfoTable[Index].NormalImage->LoadedImageProtocolInstance->ImageCodeType == EfiLoaderCode))
++      {
++        Applications++;
++      }
++    }
++  }
++
++  B550Note (B550_DETAIL_COUNT, Id[0]);
++  B550Note (B550_DETAIL_DRIVER, (UINT8)Address[0]);
++  B550Note (B550_DETAIL_DRIVER + 1, (UINT8)(Address[0] >> 8));
++  B550Note (B550_DETAIL_STATE, Id[1]);
++  B550Note (B550_DETAIL_DEVICE, (UINT8)Address[1]);
++  B550Note (B550_DETAIL_DEVICE + 1, (UINT8)(Address[1] >> 8));
++  B550Note (B550_DETAIL_SUPPORTED, Id[2]);
++  B550Note (B550_DETAIL_LOADER, (UINT8)Loader);
++  B550Note (B550_DETAIL_LOADER + 1, (UINT8)(Loader >> 8));
++  B550Note (B550_DETAIL_LOADER + 2, (UINT8)(Loader >> 16));
++  B550Note (B550_DETAIL_LEVEL, (UINT8)((Tpl >> 2) << 4 | MIN (Applications, 15)));
++}
++
+ /**
+   Interrupt Handler.
+ 
+@@ -64,6 +251,11 @@ TimerInterruptHandler (
+   EFI_TPL                        OriginalTPL;
+ 
+   OriginalTPL = NestedInterruptRaiseTPL ();
++  mTicks++;
++  if ((mTicks & 63) == 0) {
++    B550Note (B550_DETAIL_SECONDS, (UINT8)DivU64x32 (MultU64x64 (mTicks, mTimerPeriod), 10000000));
++    B550Sample ((UINTN)SystemContext.SystemContextX64->Rip, (UINTN *)(UINTN)SystemContext.SystemContextX64->Rsp, OriginalTPL);
++  }
+ 
+   SendApicEoi ();
+ 
+@@ -204,6 +396,9 @@ TimerDriverSetTimerPeriod (
+     // Enable timer interrupt
+     //
+     EnableApicTimerInterrupt ();
++#ifdef B550_TEST_NO_TIMER_IRQ
++    DisableApicTimerInterrupt ();   // test build: run on the polled fallback alone
++#endif
+   }
+ 
+   //
+@@ -292,6 +487,72 @@ TimerDriverGenerateSoftInterrupt (
+   return EFI_SUCCESS;
+ }
+ 
++STATIC UINT64   mPollLast;
++STATIC UINT64   mPollSeen;
++STATIC UINT64   mPollTicks;
++STATIC UINT64   mPollStart;
++STATIC UINT64   mPollEnd;
++STATIC BOOLEAN  mPollReady;
++
++/**
++  Drive the timer from the idle loop when timer interrupts do not arrive.
++
++  Without a tick the boot countdown, the USB keyboard and every timer event are dead.
++  This does nothing while real interrupts keep coming in. Idea and algorithm from the
++  MS-7B86 port, where the boot processor once accepted no maskable interrupt.
++
++  @param  Event    The idle loop event.
++  @param  Context  Not used.
++**/
++STATIC
++VOID
++EFIAPI
++PolledTimerTick (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  UINT64   Now;
++  UINT64   Delta;
++  UINT64   Elapsed;
++  EFI_TPL  OldTpl;
++
++  if ((mTimerPeriod == 0) || (mTimerNotifyFunction == NULL)) {
++    return;
++  }
++
++  Now = GetPerformanceCounter ();
++  if (!mPollReady || (mTicks != mPollSeen)) {
++    mPollReady = TRUE;
++    mPollSeen  = mTicks;
++    mPollLast  = Now;
++    return;
++  }
++
++  if (mPollEnd >= mPollStart) {
++    Delta = (Now >= mPollLast) ? Now - mPollLast : (mPollEnd - mPollLast) + (Now - mPollStart);
++  } else {
++    Delta = (Now <= mPollLast) ? mPollLast - Now : (mPollLast - mPollEnd) + (mPollStart - Now);
++  }
++
++  //
++  // In 100 ns units. Two periods without an interrupt mean that none is coming.
++  //
++  Elapsed = DivU64x32 (GetTimeInNanoSecond (Delta), 100);
++  if (Elapsed < ((mPollTicks == 0) ? 2 * mTimerPeriod : mTimerPeriod)) {
++    return;
++  }
++
++  mPollLast = Now;
++  if (mPollTicks++ == 0) {
++    DEBUG ((DEBUG_ERROR, "LocalApicTimer: no timer interrupts after %ld, polling instead\n", mTicks));
++  }
++
++  OldTpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++  mTimerNotifyFunction (Elapsed);
++  gBS->RestoreTPL (OldTpl);
++}
++
+ /**
+   Initialize the Timer Architectural Protocol driver
+ 
+@@ -311,6 +572,7 @@ TimerDriverInitialize (
+   )
+ {
+   EFI_STATUS  Status;
++  EFI_EVENT   PollEvent;
+ 
+   //
+   // Initialize the pointer to our notify function.
+@@ -361,5 +623,18 @@ TimerDriverInitialize (
+                   );
+   ASSERT_EFI_ERROR (Status);
+ 
+-  return Status;
++  GetPerformanceCounterProperties (&mPollStart, &mPollEnd);
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_NOTIFY,
++                  PolledTimerTick,
++                  NULL,
++                  &gIdleLoopEventGuid,
++                  &PollEvent
++                  );
++  ASSERT_EFI_ERROR (Status);
++
++  B550Crumb (B550UefiTimer);
++
++  return EFI_SUCCESS;
+ }
+diff --git a/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf b/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf
+index b85965c..8810cde 100644
+--- a/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf
++++ b/OvmfPkg/LocalApicTimerDxe/LocalApicTimerDxe.inf
+@@ -20,16 +20,21 @@
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
+   UefiCpuPkg/UefiCpuPkg.dec
+   OvmfPkg/OvmfPkg.dec
+ 
+ [LibraryClasses]
+   UefiBootServicesTableLib
++  UefiLib
++  IoLib
++  BaseMemoryLib
+   BaseLib
+   DebugLib
+   NestedInterruptTplLib
+   UefiDriverEntryPoint
+   LocalApicLib
++  TimerLib
+ 
+ [Sources]
+   LocalApicTimerDxe.h
+@@ -38,6 +43,9 @@
+ [Protocols]
+   gEfiCpuArchProtocolGuid       ## CONSUMES
+   gEfiTimerArchProtocolGuid     ## PRODUCES
++[Guids]
++  gIdleLoopEventGuid            ## CONSUMES ## Event
++  gEfiDebugImageInfoTableGuid   ## CONSUMES ## SystemTable
+ [Pcd]
+   gEfiMdePkgTokenSpaceGuid.PcdFSBClock  ## CONSUMES
+ [Depex]
+diff --git a/UefiCpuPkg/CpuDxe/CpuDxe.c b/UefiCpuPkg/CpuDxe/CpuDxe.c
+index a7a1996..7447fca 100644
+--- a/UefiCpuPkg/CpuDxe/CpuDxe.c
++++ b/UefiCpuPkg/CpuDxe/CpuDxe.c
+@@ -750,7 +750,11 @@ IdleLoopEventCallback (
+   IN VOID       *Context
+   )
+ {
+-  CpuSleep ();
++  //
++  // On the MS-7B86, a sister board, maskable interrupts did not always wake HLT. The
++  // LAPIC timer driver also ticks from this idle loop, so spin instead of sleeping.
++  //
++  CpuPause ();
+ }
+ 
+ /**
+diff --git a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
+index bb78bb9..0e940ca 100644
+--- a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
++++ b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
+@@ -9,8 +9,108 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include "PlatformBootManager.h"
+ #include "PlatformConsole.h"
++#include <Library/B550Crumb.h>
++#include <Protocol/BlockIo.h>
+ #include <Protocol/FirmwareVolume2.h>
+ 
++/**
++  Note in CMOS that a boot option is being started.
++
++  @param  Event    The ReadyToBoot event.
++  @param  Context  Not used.
++**/
++STATIC
++VOID
++EFIAPI
++B550ReadyToBoot (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  STATIC UINT8  Attempt;
++
++  B550Crumb (B550UefiReadyToBoot);
++  Attempt = MIN (Attempt + 1, 15);
++  B550Note (B550_DETAIL_STEP, B550_DETAIL_STEP_BOOT | Attempt);
++}
++
++/**
++  Put the installed Limine boot loader first in the boot order, as the owner's setup in the
++  vendor firmware does. This firmware does not keep boot entries over a restart, and without one
++  it tries every removable drive first and then only \\EFI\\BOOT\\BOOTX64.EFI, which installers
++  update less often.
++**/
++STATIC
++VOID
++AddLimineBootOption (
++  VOID
++  )
++{
++  STATIC CHAR16                    Path[] = L"\\EFI\\limine\\limine_x64.efi";
++  EFI_STATUS                       Status;
++  EFI_HANDLE                       *Handles;
++  UINTN                            Count;
++  UINTN                            Index;
++  EFI_BLOCK_IO_PROTOCOL            *BlockIo;
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *FileSystem;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_FILE_PROTOCOL                *File;
++  EFI_DEVICE_PATH_PROTOCOL         *DevicePath;
++  EFI_BOOT_MANAGER_LOAD_OPTION     Option;
++
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  for (Index = 0; Index < Count; Index++) {
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo);
++    if (EFI_ERROR (Status) || BlockIo->Media->RemovableMedia) {
++      continue;
++    }
++
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&FileSystem);
++    if (EFI_ERROR (Status) || EFI_ERROR (FileSystem->OpenVolume (FileSystem, &Root))) {
++      continue;
++    }
++
++    Status = Root->Open (Root, &File, Path, EFI_FILE_MODE_READ, 0);
++    if (!EFI_ERROR (Status)) {
++      File->Close (File);
++    }
++
++    Root->Close (Root);
++    if (EFI_ERROR (Status)) {
++      continue;
++    }
++
++    DevicePath = FileDevicePath (Handles[Index], Path);
++    if (DevicePath == NULL) {
++      continue;
++    }
++
++    Status = EfiBootManagerInitializeLoadOption (
++               &Option,
++               LoadOptionNumberUnassigned,
++               LoadOptionTypeBoot,
++               LOAD_OPTION_ACTIVE,
++               L"Limine",
++               DevicePath,
++               NULL,
++               0
++               );
++    if (!EFI_ERROR (Status)) {
++      EfiBootManagerAddLoadOptionVariable (&Option, 0);
++      EfiBootManagerFreeLoadOption (&Option);
++    }
++
++    FreePool (DevicePath);
++    break;
++  }
++
++  FreePool (Handles);
++}
++
+ /**
+   Signal EndOfDxe event and install SMM Ready to lock protocol.
+ 
+@@ -379,6 +479,10 @@ PlatformBootManagerBeforeConsole (
+   EFI_INPUT_KEY                 Down;
+   EFI_BOOT_MANAGER_LOAD_OPTION  BootOption;
+   BOOLEAN                       ConsoleInitialized;
++  EFI_EVENT                     ReadyToBootEvent;
++
++  B550Crumb (B550UefiBds);
++  EfiCreateEventReadyToBootEx (TPL_CALLBACK, B550ReadyToBoot, NULL, &ReadyToBootEvent);
+ 
+   //
+   // Register ENTER as CONTINUE key
+@@ -470,6 +574,8 @@ PlatformBootManagerAfterConsole (
+   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  White;
+   EFI_STATUS                     Status;
+ 
++  B550Crumb (B550UefiConsole);
++
+   Black.Blue = Black.Green = Black.Red = Black.Reserved = 0;
+   White.Blue = White.Green = White.Red = White.Reserved = 0xFF;
+ 
+@@ -483,8 +589,12 @@ PlatformBootManagerAfterConsole (
+     BootSplashApply ();
+   } else {
+     BootSplashApply ();
++    B550Detail (B550_DETAIL_STEP, 1);
+     EfiBootManagerConnectAll ();
++    B550Detail (B550_DETAIL_STEP, 2);
+     EfiBootManagerRefreshAllBootOption ();
++    AddLimineBootOption ();
++    B550Detail (B550_DETAIL_STEP, 3);
+   }
+ 
+   //
+@@ -609,5 +719,6 @@ PlatformBootManagerUnableToBoot (
+   VOID
+   )
+ {
++  B550Crumb (B550UefiNoBoot);
+   return;
+ }
+diff --git a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+index d1a15df..a1ebf7e 100644
+--- a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
++++ b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+@@ -67,6 +67,7 @@
+   gEdkiiBootLogo2ProtocolGuid     ## CONSUMES
+   gEdkiiPlatformLogoProtocolGuid  ## CONSUMES
+   gEfiSimpleFileSystemProtocolGuid ## CONSUMES
++  gEfiBlockIoProtocolGuid         ## CONSUMES
+   gEfiDxeSmmReadyToLockProtocolGuid
+   gEfiSmmAccess2ProtocolGuid
+   gEfiSerialIoProtocolGuid
+diff --git a/UefiPayloadPkg/UefiPayloadEntry/UefiPayloadEntry.c b/UefiPayloadPkg/UefiPayloadEntry/UefiPayloadEntry.c
+index 1a46d67..cc52770 100644
+--- a/UefiPayloadPkg/UefiPayloadEntry/UefiPayloadEntry.c
++++ b/UefiPayloadPkg/UefiPayloadEntry/UefiPayloadEntry.c
+@@ -10,6 +10,7 @@
+ #include <Guid/MemoryTypeInformation.h>
+ #include <Library/BaseArchLibSupport.h>
+ #include "UefiPayloadEntry.h"
++#include <Library/B550Crumb.h>
+ 
+ STATIC UINT32  mTopOfLowerUsableDram = 0;
+ 
+@@ -564,6 +565,8 @@ _ModuleEntryPoint (
+   UNIVERSAL_PAYLOAD_SERIAL_PORT_INFO  *UniversalSerialPort;
+   EFI_HOB_HANDOFF_INFO_TABLE          *HobInfo;
+ 
++  B550Crumb (B550UefiEntry);
++
+   Status = PcdSet64S (PcdBootloaderParameter, BootloaderParameter);
+   ASSERT_EFI_ERROR (Status);
+ 
+@@ -655,6 +658,7 @@ _ModuleEntryPoint (
+   IoWrite8 (LEGACY_8259_MASK_REGISTER_MASTER, 0xFF);
+   IoWrite8 (LEGACY_8259_MASK_REGISTER_SLAVE, 0xFF);
+ 
++  B550Crumb (B550UefiDxe);
+   Hob.HandoffInformationTable = (EFI_HOB_HANDOFF_INFO_TABLE *)GetFirstHob (EFI_HOB_TYPE_HANDOFF);
+   HandOffToDxeCore (DxeCoreEntryPoint, Hob);
+ 
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.dsc b/UefiPayloadPkg/UefiPayloadPkg.dsc
+index af3e8bb..80b9a30 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.dsc
++++ b/UefiPayloadPkg/UefiPayloadPkg.dsc
+@@ -1301,7 +1301,7 @@
+   MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+ !endif
+ !if $(VARIABLE_SUPPORT) == "EMU" || $(VARIABLE_SUPPORT) == "SMMSTORE" || $(VARIABLE_SUPPORT) == "SPI"
+-  UefiPayloadPkg/UserAuthPkg/UserAuthenticationDxe/UserAuthenticationDxe.inf
++  # UefiPayloadPkg/UserAuthPkg/UserAuthenticationDxe/UserAuthenticationDxe.inf
+ !if $(BOOTSPLASH_IMAGE)
+   UefiPayloadPkg/BootSplashConfigDxe/BootSplashConfigDxe.inf
+ !endif
+@@ -1311,7 +1311,8 @@
+   MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
+ 
+   UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
+-  UefiPayloadPkg/EcAcpiBatteryStatusDxe/EcAcpiBatteryStatusDxe.inf
++  # Desktop board: ports 62h/66h belong to the Super I/O, there is no battery to ask for.
++  # UefiPayloadPkg/EcAcpiBatteryStatusDxe/EcAcpiBatteryStatusDxe.inf
+ 
+   #
+   # SMBIOS Support
+diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
+index 0fb8c98..959fbc3 100644
+--- a/UefiPayloadPkg/UefiPayloadPkg.fdf
++++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
+@@ -334,7 +334,8 @@ INF  MdeModulePkg/Universal/MemoryTest/NullMemoryTestDxe/NullMemoryTestDxe.inf
+ INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+ INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+ !if $(VARIABLE_SUPPORT) == "EMU" || $(VARIABLE_SUPPORT) == "SMMSTORE" || $(VARIABLE_SUPPORT) == "SPI"
+-INF UefiPayloadPkg/UserAuthPkg/UserAuthenticationDxe/UserAuthenticationDxe.inf
++# No setup password: it brings in all of OpenSSL and the payload has to fit in 700 KiB.
++# INF UefiPayloadPkg/UserAuthPkg/UserAuthenticationDxe/UserAuthenticationDxe.inf
+ !if $(BOOTSPLASH_IMAGE)
+ INF UefiPayloadPkg/BootSplashConfigDxe/BootSplashConfigDxe.inf
+ !endif
+@@ -346,9 +347,9 @@ INF LvglPkg/LvglSetupDxe/LvglSetupDxe.inf
+ INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+ !endif
+ INF MdeModulePkg/Universal/TimeDateSettingsDxe/TimeDateSettingsDxe.inf
+-INF MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
++# not on this board: INF MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
+ INF UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
+-INF UefiPayloadPkg/EcAcpiBatteryStatusDxe/EcAcpiBatteryStatusDxe.inf
++# INF UefiPayloadPkg/EcAcpiBatteryStatusDxe/EcAcpiBatteryStatusDxe.inf
+ 
+ INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
+ !if $(BOOTSPLASH_IMAGE)
+@@ -433,10 +434,10 @@ INF  RuleOverride=BINARY USE = IA32 FSDrivers/ext2.inf
+ INF  RuleOverride=BINARY USE = IA32 FSDrivers/ntfs.inf
+ INF  RuleOverride=BINARY USE = IA32 FSDrivers/ext4.inf
+ !else
+-INF  RuleOverride=BINARY USE = X64 FSDrivers/exfat.inf
+-INF  RuleOverride=BINARY USE = X64 FSDrivers/ext2.inf
+-INF  RuleOverride=BINARY USE = X64 FSDrivers/ntfs.inf
+-INF  RuleOverride=BINARY USE = X64 FSDrivers/ext4.inf
++# INF  RuleOverride=BINARY USE = X64 FSDrivers/exfat.inf
++# INF  RuleOverride=BINARY USE = X64 FSDrivers/ext2.inf
++# INF  RuleOverride=BINARY USE = X64 FSDrivers/ntfs.inf
++# INF  RuleOverride=BINARY USE = X64 FSDrivers/ext4.inf
+ !endif
+ 
+ #
+@@ -464,8 +465,8 @@ INF  SecurityPkg/Tcg/Tcg2Config/Tcg2ConfigDxe.inf
+ #
+ # Usb Support
+ #
+-INF MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
+-INF MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
++# not on this board: INF MdeModulePkg/Bus/Pci/UhciDxe/UhciDxe.inf
++# not on this board: INF MdeModulePkg/Bus/Pci/EhciDxe/EhciDxe.inf
+ INF MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
+ INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+ INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
