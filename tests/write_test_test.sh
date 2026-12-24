@@ -23,7 +23,7 @@ PY
 }
 build/fence_test > /dev/null 2>&1 || cc -O1 -o build/fence_test tests/fence_test.c
 build/fence_test | grep -q 'all cases pass' && ok "command filter: unit test" || no "command filter: unit test"
-diff <(sed -n '/^+++ b\/include\/b550_fence.h/,/^diff /p' tools/flashrom-1.8.0-testblock.patch | grep '^+' | grep -v '^+++' | cut -c2-) tools/b550_fence.h > /dev/null \
+diff <(sed -n '/^+++ b\/include\/b550_fence.h/,/^diff /p' tools/flashrom-1.8.0-testblock.patch | grep '^+' | grep -v '^+++' | cut -c2-) <(grep -v SPDX tools/b550_fence.h) > /dev/null \
   && ok "the patch carries the same filter as tools/b550_fence.h" || no "the patch and tools/b550_fence.h differ"
 (cd tools/bin && sha256sum -c --quiet SHA256SUMS) && ok "tools/bin matches its SHA256SUMS" || no "tools/bin hashes"
 

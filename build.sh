@@ -13,9 +13,11 @@ bios=$top/official/B550AORUSELITEV2.F20c
 echo "c86d278a4c4527a6e51d346f240a18802c053cbc9fe1a7ca859cb6f2e47b2293  $bios" | sha256sum -c --quiet || { echo "Gigabyte's BIOS F20c is missing: docs/this-board.md, step 3"; exit 1; }
 mkdir -p "$b" "$out"
 
-# The payloads, once
-[ -s "$top/build/grub.elf" ] || "$top/tools/build_grub.sh"
-[ -s "$top/build/UEFIPAYLOAD.fd" ] || "$top/tools/build_edk2.sh" > "$top/build/edk2.log" 2>&1 || { tail -20 "$top/build/edk2.log"; exit 1; }
+# The payloads, again only when something they are made of has changed
+fresh() { [ -s "$top/build/$1" ] && [ "$(cat "$top/build/$1.from" 2>/dev/null)" = "$2" ]; }
+g=$(cat "$top"/{src/grub/.git/tested,patches/grub-b550.patch,configs/grub-payload.cfg,tools/build_grub.sh} | sha256sum); e=$(cat "$top"/{src/edk2/.git/tested,patches/edk2-b550.patch,tools/build_edk2.sh} | sha256sum)
+fresh grub.elf "$g" || { "$top/tools/build_grub.sh" && echo "$g" > "$top/build/grub.elf.from"; }
+fresh UEFIPAYLOAD.fd "$e" || { "$top/tools/build_edk2.sh" > "$top/build/edk2.log" 2>&1 && echo "$e" > "$top/build/UEFIPAYLOAD.fd.from"; } || { tail -20 "$top/build/edk2.log"; exit 1; }
 
 { cat "$top/configs/$name.config"
   if [ "$name" = dual ]; then tail -c 16777216 "$bios" > "$b/vendor-upper.bin"; echo "CONFIG_B550_VENDOR_IMAGE=\"$b/vendor-upper.bin\""; else echo "CONFIG_VERMEER_VENDOR_BIOS=\"$bios\""; fi

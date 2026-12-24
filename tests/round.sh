@@ -11,7 +11,7 @@ t() { local n=$1; shift; case $n in flashtool) [ "$SKIP_FLASHTOOL" ] && return;;
 case $1 in
 a) t faults emu/faults.sh "$I" 200 & t hook tests/hook_test.sh "$(dirname "$I")/switch-image.bin" "$I" & t checksums python3 -I tests/stock_checksums.py & t ram python3 -I tools/b550_ram.py "$I" --need-xmp &
    t qflash python3 -I tests/qflash_check.py "$I" & t logcode build/flash_log_test_dual "$I" & t fence build/dual_fence_test & t fence-testblock build/fence_test & t tables python3 -I tests/board_tables_test.py &;;
-b) export B550_DUAL=$I; t flashtool $py tests/flash_tool_test.py & t boottool $py tests/boot_tool_test.py & t readlog tests/read_log_test.sh & t writetest tests/write_test_test.sh &;;
+b) export B550_DUAL=$I; t flashtool $py tests/flash_tool_test.py & t boottool $py tests/boot_tool_test.py & t readlog tests/read_log_test.sh & wait; t writetest tests/write_test_test.sh;;    # it refuses to run next to another flashrom
 c) t linux tests/board_linux.sh "$I"; t linux-uefi env PAYLOAD=U DIR=build/board-uefi tests/board_linux.sh "$I";;
 esac
 wait; [ ! -s "$bad" ] && echo "PART $1 PASSES" || { echo "PART $1 FAILED: $(tr '\n' ' ' < "$bad")"; exit 1; }

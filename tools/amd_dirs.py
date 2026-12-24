@@ -27,7 +27,7 @@ def show(o, b, ind=0):
         print(f'{p}{o:#09x} {c.decode()} {n} entries, checksum {"ok" if ok else "BAD"}')
         subs = []
         for i in range(n):
-            e = o + 16 + i * es; t, sub = rom[e], rom[e+1]; sz, src = struct.unpack_from('<IQ', rom, e + 4)
+            e = o + 16 + i * es; t, sub = rom[e], rom[e+3] & 7 if es == 24 else rom[e+1]; sz, src = struct.unpack_from('<IQ', rom, e + 4)
             x = ''
             if es == 24: x = f' flags {rom[e+2]:#04x} inst {rom[e+2]>>4} dst {struct.unpack_from("<Q", rom, e+16)[0]:#x}'
             if t in (0x40, 0x70, 0x48, 0x4a): subs.append(off(src, b))

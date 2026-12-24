@@ -18,7 +18,7 @@ Many files exist twice. Subprogram 1 (".1" below) is for Ryzen 5000 (SMU firmwar
 | 03 | `PSP_RECOVERY` | 67 | first program if the second directory is broken |
 | 08.1, 12.1 | `PSP_SMU_FIRMWARE`, `2` | 130, 1 | power, clocks and voltages |
 | 0a | `ABL_PUBKEY` | 2 | key for the RAM setup |
-| 0b | `PSP_FUSE_CHAIN` | 0 | one number with switches |
+| 0b | `PSP_FUSE_CHAIN` | 0 | one number with switches. Not from the file: the build writes it (`PSP_SOFTFUSE`) |
 | 21 | `WRAPPED_IKEK` | 0 | key for encrypted parts |
 | 24.1, 45 | `SEC_GASKET`, `TOS_SEC_POLICY` | 10, 3 | access rights inside the CPU |
 | 28 | `DRIVER_ENTRIES` | 106 | drivers of the PSP's system |

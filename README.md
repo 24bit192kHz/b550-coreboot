@@ -1,7 +1,7 @@
 # b550-coreboot
 
 Guides, build script, flash tools, emulator and tests for running [coreboot](https://www.coreboot.org) on the
-**Gigabyte B550 AORUS ELITE V2** (rev 1.0 and 1.1) with a **Ryzen 9 5950X**, and for bringing it to similar AM4 boards.
+**Gigabyte B550 AORUS ELITE V2** (rev 1.0) with a **Ryzen 9 5950X**, and for bringing it to similar AM4 boards.
 
 The coreboot code itself is in the fork [24bit192kHz/coreboot](https://github.com/24bit192kHz/coreboot).
 
@@ -26,7 +26,7 @@ with a 1.8 V adapter and a WSON-8 probe.** There is no warranty of any kind.
 |---|---|
 | Tested | Ryzen 9 5950X, four 16 GiB DDR4-3200 modules, RTX 3080 Ti, Linux. All cores with boost, PCIe Gen4, chipset at Gen3, Resizable BAR, NVMe, SATA, USB, network, sound, fan control, restart, power off, start from power off |
 | Payloads | GRUB (no picture before Linux has its graphics driver), UEFI from edk2 (picture and menu) |
-| Not tested | other Ryzen 5000 desktop processors, Windows, PS/2, TPM header |
+| Not tested | board rev 1.1, other Ryzen 5000 desktop processors, Windows, PS/2, TPM header |
 | Built, never started | a complete image without the vendor BIOS (`./build.sh full`) |
 | Not supported | S3 sleep, Secure Boot, Ryzen 3000, processors with graphics, board rev 1.2 and later (16 MiB flash) |
 

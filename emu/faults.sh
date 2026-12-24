@@ -84,7 +84,7 @@ for f in ok $F $U cold notemp nopump always; do
   case $f in
     cold) grep -aqF "fans: $COLD_CURVES" $p.out || { printf 'FAN CURVES WRONG | '; bad=1; };;
     notemp) grep -aqF "fans: $EMPTY on" $p.out && grep -aq 'Fan 5: no temperature, running at full speed' $p.log || { printf 'NO SAFE FANS WITHOUT A TEMPERATURE | '; bad=1; };;
-    nopump) [ -z "$PUMP" ] || grep -aqF "fans: $EMPTY OFF" $p.out && grep -aq "The water pump doesn't turn, resetting the fan controller" $p.log || { printf 'STOPPED PUMP NOT SEEN | '; bad=1; };;
+    nopump) [ -z "$PUMP" ] || { grep -aqF "fans: $EMPTY OFF" $p.out && grep -aq "The water pump doesn't turn, resetting the fan controller" $p.log; } || { printf 'STOPPED PUMP NOT SEEN | '; bad=1; };;
     *) grep -aqF "fans: $CURVES" $p.out || { printf 'FAN CURVES WRONG | '; bad=1; };;
   esac
   # CPU voltage controller: as F20c leaves it, written only where it differed, pins and page put back

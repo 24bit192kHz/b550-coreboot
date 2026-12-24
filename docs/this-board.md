@@ -7,7 +7,7 @@ Commands run on the board itself, in the folder of this repository. `sudo` marks
 
 | | Must be | How to see it |
 |---|---|---|
-| Board | rev 1.0 or 1.1 | printed on the board, lower left corner. Rev 1.2 and later have a 16 MiB flash chip: stop |
+| Board | rev 1.0. Rev 1.1 has the same BIOS files but is untested | printed on the board, lower left corner. Rev 1.2 and later have a 16 MiB flash chip: stop |
 | Processor | Ryzen 5000 desktop without graphics. Only the 5950X is tested | `lscpu` |
 | BIOS | F20c, set up the way you want it, with XMP | `cat /sys/class/dmi/id/bios_version` |
 | System | x86-64 Linux with systemd. Tested on an Arch-based one | |
@@ -33,7 +33,7 @@ Before you go on, have:
 
 ```sh
 # Arch Linux. Other distributions: the same programs, setup.sh names each one that is missing
-sudo pacman -S --needed base-devel git meson ninja nasm acpica python curl pciutils rsync openssh flashrom mtools grub
+sudo pacman -S --needed base-devel git meson ninja nasm acpica python curl pciutils rsync openssh flashrom mtools cpio grub
 
 git clone https://github.com/24bit192kHz/b550-coreboot && cd b550-coreboot
 ./setup.sh
@@ -73,7 +73,7 @@ coreboot does not read the vendor's setup. These values are in the code and are 
 | Check of the water pump | `dual/pump.c` | expects a pump on **CPU_OPT**. If nothing with a speed signal is connected there, remove the line `ramstage-y += pump.c` from `dual/Makefile.mk`. Otherwise each start waits up to 8 s and the fans run without their curves |
 | Fan type | `mainboard.c`, GPIO 5, 21, 135, 138, 141 | every header is set to PWM, whatever the vendor's setup says. Fans with 3 pins run at full speed |
 | Load line of the voltage controller | `vrm.c` | the vendor's "Standard" setting for processors with 12 and 16 cores |
-| Processor stepping | `dual/Makefile.mk` | takes microcode for revision `0xa212` (5950X stepping B2). A Vermeer B0 needs `0xa210` there |
+| Processor stepping | `dual/Makefile.mk` | takes microcode for revision `0xa212` (5950X stepping B2). A Vermeer B0 needs `a210` in place of every `a212` in that file |
 | Power limits, Curve Optimizer | `dual/tuning.c` | **off**. The numbers belong to one processor and can crash another one |
 
 Your changes stay until a new version of this repository needs another commit of coreboot. Then `setup.sh` stops and tells you how to keep them.
@@ -90,7 +90,7 @@ tests/round.sh b build/round
 
 `build.sh` never touches the flash. Its last step proves that only the switch and one jump differ from your backup outside of coreboot's own areas.
 If you changed fan curves in step 4, the test `faults` reports `FAN CURVES WRONG`: it knows only the curves
-in the repository. Every other message counts. See [testing.md](testing.md).
+in the repository. With other cards or drives behind the chipset than in the author's PC, it reports `CHIPSET PORTS WRONG` in the runs `cold`, `notemp` and `nopump`. Every other message counts. See [testing.md](testing.md).
 
 ## 6. Recovery: prepare the way back
 
@@ -160,7 +160,7 @@ This arms coreboot for exactly one start and restarts. coreboot then runs a UEFI
 - `cat /sys/class/dmi/id/bios_vendor` prints `coreboot` when it worked.
 
 Without `uefi`, coreboot starts GRUB directly. That is faster, but the screen stays dark until Linux has its graphics driver. This GRUB
-uses the first `/grub/grub.cfg` or `/boot/grub/grub.cfg` that it finds, on NVMe, then SATA, then USB. It reads **FAT and ext4 only**, so menu, kernel and initramfs must be on
+uses the first `/grub/grub.cfg` or `/boot/grub/grub.cfg` that it finds, on NVMe, then SATA, then USB. It reads **FAT and ext4 only**, on NVMe and SATA drives with a **GPT**, so menu, kernel and initramfs must be on
 such a partition: no btrfs, XFS, LVM or LUKS.
 
 A restart hides faults, because the hardware keeps values of the vendor BIOS. Test power off and a start from power off on their own, with a hand on the
@@ -197,11 +197,12 @@ coreboot again.
 
 Compare coreboot with the vendor BIOS before you rely on it: [testing.md](testing.md#comparison-with-the-vendor-bios).
 
-The log area in the chip holds several starts, then coreboot stops writing. `sudo tools/b550_flash.py clear-log` empties it.
+The log area in the chip holds about nine starts, then coreboot stops writing. `sudo tools/b550_flash.py clear-log` empties it.
 
 ## 11. Update and remove
 
 ```sh
+git pull && ./setup.sh
 ./build.sh dual && sudo tools/b550_flash.py update      # writes only coreboot's own area
 sudo tools/b550_flash.py uninstall                      # puts your backup back in every block that was used
 ```

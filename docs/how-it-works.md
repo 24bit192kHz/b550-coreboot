@@ -48,7 +48,7 @@ If the CMOS is cleared, the vendor BIOS starts.
 
 ## Safety nets
 
-All of these are in the branch `board` only, not in the patches for coreboot.
+None of these are in the patches for coreboot. The switch and the flash tools are in this repository, the others in the branch `board` of the fork.
 
 - **Reset button.** Leads to the vendor BIOS, except in the modes `always` and `stock-first`.
 - **Hang guard** (`dual/hang_guard.c`). The watchdog of the FCH resets the board 240 s after the start of coreboot, unless Linux takes it over with `sp5100_tco`. That includes the time in the menu of the UEFI. Not in mode `always`.

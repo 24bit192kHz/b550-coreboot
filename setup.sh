@@ -13,7 +13,8 @@ pkg-config --exists libpci || { echo "missing: the headers of libpci (package pc
 
 tree() { # folder, url, commit, submodules ("all", "none" or paths), patches: a clean checkout with our patches on top
   local d=src/$1 url=$2 c=$3 sub=$4; shift 4
-  [ "$(cat "$d/.git/tested" 2>/dev/null)" = "$c $*" ] && return
+  local want; want="$c $(for p in "$@"; do sha256sum < "$top/patches/$p"; done)"
+  [ "$(cat "$d/.git/tested" 2>/dev/null)" = "$want" ] && return
   [ -d "$d/.git" ] || git clone "$url" "$d"
   if [ -e "$d/.git/tested" ] && [ $# = 0 ] && ! git -C "$d" diff --quiet --ignore-submodules HEAD; then
     echo "$d has changes of your own, and this version needs another commit of it. Save them first:"
@@ -22,7 +23,7 @@ tree() { # folder, url, commit, submodules ("all", "none" or paths), patches: a 
   git -C "$d" checkout -q --force "$c"; git -C "$d" clean -qfd
   case $sub in all) git -C "$d" submodule update --init --checkout;; none) ;; *) git -C "$d" submodule update --init --checkout $sub;; esac
   for p in "$@"; do git -C "$d" apply --whitespace=nowarn "$top/patches/$p"; done
-  echo "$c $*" > "$d/.git/tested"
+  echo "$want" > "$d/.git/tested"
 }
 # The branch "board" of the fork: coreboot, the port, and the start next to the vendor BIOS
 tree coreboot "${COREBOOT_URL:-https://github.com/24bit192kHz/coreboot.git}" 418462342b 3rdparty/vboot

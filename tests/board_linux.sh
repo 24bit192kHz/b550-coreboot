@@ -9,6 +9,7 @@
 #   SMI=model                           do not run coreboot's SMM handler, only imitate it
 cd "$(dirname "$0")/.." || exit 1
 img=${1:-out/b550-dual-32M.rom}; B=${DIR:-build/board}; H=$B/handoff; mkdir -p $B/initrd; umask 077
+command -v cpio > /dev/null || { echo "missing: cpio"; exit 1; }
 gcc -O2 -w -o build/board_kvm tests/board_kvm.c -lpthread || exit 1
 gcc -O2 -w -static -o $B/initrd/init tests/board_init.c || exit 1
 K=/usr/lib/modules/$(uname -r)

@@ -115,7 +115,7 @@ def plain():
 
 def swap():		# one image in the chip, then another build over it, and back: only coreboot's area may change
     res = []; cb = str(P/'tools/bin/flashrom-cb'); a = DUAL; start = drifted(a, 7); b = Box('swap', start)
-    f = bytearray(a); free = next(o for o in range(0x1ff0000, 0x1f20000, -K) if set(a[o:o + 8 * K]) == {255}); f[free:free + 8 * K] = b'\x5a' * (8 * K); f = bytes(f)
+    f = bytearray(a); f[0x1f80000:0x1f88000] = bytes(x ^ 0x5a for x in a[0x1f80000:0x1f88000]); f = bytes(f)		# other bytes in the payload
     imgs = [b.d/'one.rom', b.d/'two.rom']; [i.write_bytes(x) for i, x in zip(imgs, (a, f))]
     (b.d/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(x).hexdigest()}  {i.name}\n' for i, x in zip(imgs, (a, f))))
     def t(n, ok): res.append((n, bool(ok), b.out))

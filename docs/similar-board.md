@@ -25,14 +25,15 @@ The way of installing used here, coreboot next to the vendor BIOS, needs a 32 Mi
 | `src/drivers/amd/promontory19` | on B550. Tried on one board: the USB port mask and map are the values of its vendor BIOS, and what each bit means is not known |
 | `src/superio/ite/it8688e` | if your board has this chip. coreboot supports many others |
 | `src/mainboard/gigabyte/b550_aorus_elite_v2` | as a pattern. Each value is from this board |
-| `dual/` in the branch `board`, `hook/`, `tools/make_dual.py`, `tools/b550_flash.py` | the idea. Every address in them belongs to BIOS F20c of this board, and `pump.c`, `start_watch.c`, `ram.c` and `tuning.c` drive chips of this board: take them out of `dual/Makefile.mk` first. For a Vermeer B0, change the microcode revision there to `0xa210` |
+| `dual/` in the branch `board`, `hook/`, `tools/make_dual.py`, `tools/b550_flash.py` | the idea. Every address in them belongs to BIOS F20c of this board, and `pump.c`, `start_watch.c`, `ram.c` and `tuning.c` drive chips of this board: take them out of `dual/Makefile.mk` first, and `start_watch_answer()` out of `bootblock.c`. For a Vermeer B0, put `a210` in place of every `a212` in that file |
 | `tools/board_tables.py`, `tools/amd_dirs.py` | any AM4 BIOS file. `amd_dirs.py` needs the plain content of the flash, without a header in front |
 
 ## Where each value comes from
 
 Copy the board folder, rename it, and replace the values one file at a time. The branch `upstream` makes a complete image, built as in the
 [README of the fork](https://github.com/24bit192kHz/coreboot#build). To start next to your vendor BIOS, work on `board` and change the addresses in `dual/`, `hook/hook.h`, `tools/make_dual.py` and
-`tools/b550_flash.py` too.
+`tools/b550_flash.py` too, and in the write filter of flashrom: `tools/b550_dual_fence.h` and its copy in `tools/flashrom-1.8.0-dual.patch`. Then delete `tools/bin/flashrom-cb` and
+`tools/bin/flashrom-install` and run `./setup.sh`.
 
 **Before the first build, take `vrm.c` out of the `Makefile.mk` of the board.** It writes to any PMBus 1.3 controller at I2C bus 2, address 0x60, and its load lines are for 12 and 16 cores.
 
@@ -49,7 +50,7 @@ Copy the board folder, rename it, and replace the values one file at a time. The
 | `vrm.c` | voltage controller | print on the chip. Add the file back only with the writes that your vendor BIOS makes |
 | `hda_verb.c` | codec and pins | `/proc/asound/card*/codec*`, `util/autoport` in coreboot |
 | `Kconfig` | flash size | 16 MiB (`BOARD_ROMSIZE_KB_16384`), also with a 32 MiB chip: the image is one half |
-| `Kconfig` | EFS SPI mode, speed, Micron flag | bytes 0x47, 0x48 and 0x49 of the Embedded Firmware Structure, in the line that `tools/amd_dirs.py` prints below `=== EFS` |
+| `Kconfig` | EFS SPI mode, speed, Micron flag | bytes 0x47, 0x48 and 0x49 of the Embedded Firmware Structure, in the line that `tools/amd_dirs.py` prints below `=== EFS`. In a 32 MiB file take the second one, `0x1020000` |
 | `VERMEER_VENDOR_BIOS` | RAM settings, AMD's firmware | the BIOS file **for your exact board**. The RAM settings in it describe your slots |
 
 Never copy a register value from here without finding it in the vendor BIOS of your own board.

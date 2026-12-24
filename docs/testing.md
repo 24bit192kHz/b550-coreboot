@@ -43,7 +43,7 @@ sudo tools/score.py run now.json            # under coreboot
 sudo tools/score.py compare stock.json now.json --fast
 ```
 
-One line per item, PASS or FAIL: every drive with its speed, network, every USB controller, graphics driver, monitors, sound, threads, boost clock, RAM, temperatures, fans, PCIe links, Resizable
+It needs `perf`, `ethtool`, `dmidecode`, `aplay` (alsa-utils) and, for an NVIDIA card, `nvidia-smi`. One line per item, PASS or FAIL: every drive with its speed, network, every USB controller, graphics driver, monitors, sound, threads, boost clock, RAM, temperatures, fans, PCIe links, Resizable
 BAR, new kernel errors, machine check registers, failed services.
 
 The network lines need a second computer, and restart and power off cannot be measured from inside. Without these options, their lines FAIL:
