@@ -1,7 +1,7 @@
-From 96e9dffe8477ed6e04921d9aadaf09062880130f Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: 24bit192khz <noreply@localhost>
 Date: Thu, 24 Dec 2026 08:33:46 +0300
-Subject: [PATCH 3/4] board: line counter stops at the payload
+Subject: [PATCH] board: line counter stops at the payload
 
 ---
  src/mainboard/gigabyte/b550_aorus_elite_v2/dual/crumbs.c | 3 ++-
@@ -21,3 +21,6 @@ index fb04f979f4..24555517db 100644
  		write_unlogged_lines(++lines);
  }
  
+-- 
+2.56.1
+

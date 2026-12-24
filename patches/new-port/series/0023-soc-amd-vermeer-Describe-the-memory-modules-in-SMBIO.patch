@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 13:09:37 +0300
+Subject: [PATCH] soc/amd/vermeer: Describe the memory modules in SMBIOS
+
+The PSP reads the SPD of the modules and leaves a copy in the APOB. Use
+it for the SMBIOS tables of type 16 and 17. The actual speed and the ECC
+mode come from the memory controller.
+
+Turn find_memory_map() into find_entry() to look up both entries of the
+APOB. The 0x20 bytes that the memory map skipped are a hash in the
+header of every entry, so move them there.
+
+TEST=dmidecode shows four modules with 16 GiB at 3200 MT/s on a Gigabyte
+B550 AORUS ELITE V2.
+---
+ src/soc/amd/vermeer/Makefile.mk        |  1 +
+ src/soc/amd/vermeer/apob.c             | 31 ++++++++++---
+ src/soc/amd/vermeer/dmi.c              | 62 ++++++++++++++++++++++++++
+ src/soc/amd/vermeer/include/soc/apob.h | 15 +++++++
+ tests/soc/amd/vermeer/apob-test.c      |  4 +-
+ 5 files changed, 105 insertions(+), 8 deletions(-)
+ create mode 100644 src/soc/amd/vermeer/dmi.c
+
+diff --git a/src/soc/amd/vermeer/Makefile.mk b/src/soc/amd/vermeer/Makefile.mk
+index d04392d9e5..68dc578e5b 100644
+--- a/src/soc/amd/vermeer/Makefile.mk
++++ b/src/soc/amd/vermeer/Makefile.mk
+@@ -20,6 +20,7 @@ ramstage-y	+= apob.c
+ ramstage-y	+= chip.c
+ ramstage-y	+= cppc.c
+ ramstage-y	+= cpu.c
++ramstage-y	+= dmi.c
+ ramstage-y	+= dxio.c
+ ramstage-y	+= fch.c
+ ramstage-y	+= ../cezanne/mca.c
+diff --git a/src/soc/amd/vermeer/apob.c b/src/soc/amd/vermeer/apob.c
+index b11c61f514..fa75a5367c 100644
+--- a/src/soc/amd/vermeer/apob.c
++++ b/src/soc/amd/vermeer/apob.c
+@@ -4,6 +4,8 @@
+ #include <soc/apob.h>
+ #include <types.h>
+ 
++#define APOB_MEMORY_GROUP	1
++#define APOB_MEMORY_MODULES	17
+ #define APOB_FABRIC_GROUP	9
+ #define APOB_SYSTEM_MEMORY_MAP	9
+ 
+@@ -12,6 +14,13 @@ struct apob_entry {
+ 	uint32_t type;
+ 	uint32_t instance;
+ 	uint32_t size;
++	uint8_t hmac[0x20];
++} __packed;
++
++struct memory_modules {
++	struct apob_entry header;
++	uint32_t version;
++	struct apob_memory_module modules[VERMEER_MAX_MODULES];
+ } __packed;
+ 
+ struct memory_hole {
+@@ -23,15 +32,14 @@ struct memory_hole {
+ 
+ struct system_memory_map {
+ 	struct apob_entry header;
+-	uint8_t reserved[0x20];
+ 	uint64_t top;
+ 	uint32_t count;
+ 	uint32_t padding;
+ 	struct memory_hole holes[];
+ } __packed;
+ 
+-static const struct system_memory_map *find_memory_map(const struct apob_base_header *apob,
+-						       size_t capacity)
++static const void *find_entry(const struct apob_base_header *apob, size_t capacity,
++			      uint32_t group, uint32_t type)
+ {
+ 	if (capacity < sizeof(*apob) || apob->signature != APOB_SIGNATURE ||
+ 	    apob->size > capacity || apob->offset_of_first_entry < sizeof(*apob))
+@@ -44,8 +52,8 @@ static const struct system_memory_map *find_memory_map(const struct apob_base_he
+ 		if (entry->size < sizeof(*entry) || entry->size > apob->size - offset)
+ 			return NULL;
+ 
+-		if (entry->group == APOB_FABRIC_GROUP && entry->type == APOB_SYSTEM_MEMORY_MAP)
+-			return (const struct system_memory_map *)entry;
++		if (entry->group == group && entry->type == type)
++			return entry;
+ 
+ 		offset += entry->size;
+ 	}
+@@ -53,12 +61,23 @@ static const struct system_memory_map *find_memory_map(const struct apob_base_he
+ 	return NULL;
+ }
+ 
++const struct apob_memory_module *vermeer_get_memory_modules(void)
++{
++	const void *apob = (const void *)(uintptr_t)CONFIG_PSP_APOB_DRAM_ADDRESS;
++	const struct memory_modules *modules = find_entry(apob, CONFIG_PSP_APOB_DRAM_SIZE,
++							  APOB_MEMORY_GROUP,
++							  APOB_MEMORY_MODULES);
++
++	return modules && modules->header.size == sizeof(*modules) ? modules->modules : NULL;
++}
++
+ /* The PSP and SMU can retain parts of DRAM below TOP_MEM2 after boot. */
+ bool vermeer_get_dram_map(struct memranges *ranges, const struct apob_base_header *apob,
+ 			  size_t capacity, uint64_t tom2)
+ {
+ 	const uint64_t start = 4ULL * GiB;
+-	const struct system_memory_map *map = find_memory_map(apob, capacity);
++	const struct system_memory_map *map = find_entry(apob, capacity, APOB_FABRIC_GROUP,
++							 APOB_SYSTEM_MEMORY_MAP);
+ 
+ 	if (!map || map->header.size < sizeof(*map) || map->count > VERMEER_MAX_HOLES ||
+ 	    map->count > (map->header.size - sizeof(*map)) / sizeof(*map->holes))
+diff --git a/src/soc/amd/vermeer/dmi.c b/src/soc/amd/vermeer/dmi.c
+new file mode 100644
+index 0000000000..e7f270a59a
+--- /dev/null
++++ b/src/soc/amd/vermeer/dmi.c
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/* The PSP trains the memory and leaves a copy of the modules' SPDs in the APOB. */
++
++#include <amdblocks/smn.h>
++#include <bootstate.h>
++#include <cbmem.h>
++#include <console/console.h>
++#include <device/dram/ddr4.h>
++#include <memory_info.h>
++#include <smbios.h>
++#include <soc/apob.h>
++#include <string.h>
++#include <types.h>
++
++#define UMC_REG(channel, offset)	(0x50000 + (channel) * 0x100000 + (offset))
++#define UMC_DRAM_CONFIG(channel)	UMC_REG(channel, 0x200)
++#define  UMC_MEMORY_CLOCK_RATIO		0x7f	/* 33.3 MHz each */
++#define UMC_CAPABILITIES_HI(channel)	UMC_REG(channel, 0xdf4)
++#define  UMC_ECC_ENABLED		BIT(30)
++
++/* The PSP also stores the serial and part number here, which breaks the checksum. */
++#define SPD_COPY_OFFSET			80
++#define SPD_COPY_SIZE			24
++
++static enum cb_err add_module(const struct apob_memory_module *module)
++{
++	const uint32_t ratio = smn_read32(UMC_DRAM_CONFIG(module->channel)) &
++			       UMC_MEMORY_CLOCK_RATIO;
++	/* The ratio counts 33.3 MHz of the memory clock, and DDR moves data twice per clock. */
++	const uint16_t mts = ratio * 200 / 3;
++	struct dimm_attr_ddr4_st info;
++	spd_ddr4_raw_data spd;
++
++	memcpy(spd, module->spd, sizeof(spd));
++	memset(&spd[SPD_COPY_OFFSET], 0, SPD_COPY_SIZE);
++
++	if (spd_decode_ddr4(&info, spd) != SPD_STATUS_OK)
++		return CB_ERR;
++
++	return spd_add_smbios17_ddr4(module->channel, module->slot, mts, &info);
++}
++
++static void prepare_dmi(void *unused)
++{
++	const struct apob_memory_module *modules = vermeer_get_memory_modules();
++
++	for (size_t i = 0; modules && i < VERMEER_MAX_MODULES; i++) {
++		if (modules[i].present && add_module(&modules[i]) != CB_SUCCESS)
++			printk(BIOS_ERR, "Invalid SPD in channel %u, slot %u\n",
++			       modules[i].channel, modules[i].slot);
++	}
++
++	struct memory_info *info = cbmem_find(CBMEM_ID_MEMINFO);
++
++	if (info)
++		info->ecc_type = smn_read32(UMC_CAPABILITIES_HI(info->dimm[0].channel_num)) &
++				 UMC_ECC_ENABLED ? MEMORY_ARRAY_ECC_SINGLE_BIT :
++				 MEMORY_ARRAY_ECC_NONE;
++}
++
++BOOT_STATE_INIT_ENTRY(BS_WRITE_TABLES, BS_ON_ENTRY, prepare_dmi, NULL);
+diff --git a/src/soc/amd/vermeer/include/soc/apob.h b/src/soc/amd/vermeer/include/soc/apob.h
+index dc9dec5183..cb69e2dd21 100644
+--- a/src/soc/amd/vermeer/include/soc/apob.h
++++ b/src/soc/amd/vermeer/include/soc/apob.h
+@@ -6,9 +6,24 @@
+ #include <amdblocks/apob_cache.h>
+ #include <memrange.h>
+ 
++#define VERMEER_MAX_MODULES	16
++
++struct apob_memory_module {
++	uint8_t socket;
++	uint8_t channel;
++	uint8_t slot;
++	uint8_t reserved_03;
++	uint8_t present;
++	uint8_t reserved_05[15];
++	uint8_t spd[512];
++} __packed;
++
+ /* The Vermeer system memory map has room for 18 descriptors. */
+ #define VERMEER_MAX_HOLES	18
+ 
++/* Returns an array of VERMEER_MAX_MODULES entries. */
++const struct apob_memory_module *vermeer_get_memory_modules(void);
++
+ bool vermeer_get_dram_map(struct memranges *ranges, const struct apob_base_header *apob,
+ 			  size_t capacity, uint64_t tom2);
+ 
+diff --git a/tests/soc/amd/vermeer/apob-test.c b/tests/soc/amd/vermeer/apob-test.c
+index 289d32f0cb..361766770c 100644
+--- a/tests/soc/amd/vermeer/apob-test.c
++++ b/tests/soc/amd/vermeer/apob-test.c
+@@ -4,10 +4,10 @@
+ #include <soc/apob.h>
+ #include <tests/test.h>
+ 
+-/* One unrelated 16-byte entry precedes the fabric memory map. */
++/* An unrelated entry without data precedes the fabric memory map. */
+ struct test_apob {
+ 	struct apob_base_header header;
+-	uint8_t other[16];
++	uint8_t other[0x30];
+ 	uint8_t map[0x40 + 2 * 24];
+ };
+ 
+-- 
+2.56.1
+

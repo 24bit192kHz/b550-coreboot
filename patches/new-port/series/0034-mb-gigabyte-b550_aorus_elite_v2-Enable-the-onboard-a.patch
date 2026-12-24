@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 13:09:38 +0300
+Subject: [PATCH] mb/gigabyte/b550_aorus_elite_v2: Enable the onboard audio
+
+The codec is a Realtek ALCS1200A behind the HDA controller of the CPU.
+Add the ID of this controller to the common driver.
+
+TEST=Linux finds the codec with the same pin configuration as with the
+vendor firmware and plays through it.
+---
+ src/include/device/pci_ids.h                  |  1 +
+ .../gigabyte/b550_aorus_elite_v2/Kconfig      |  1 +
+ .../b550_aorus_elite_v2/devicetree.cb         |  3 ++
+ .../gigabyte/b550_aorus_elite_v2/hda_verb.c   | 33 +++++++++++++++++++
+ src/soc/amd/common/block/hda/hda.c            |  1 +
+ src/soc/amd/vermeer/Kconfig                   |  1 +
+ src/soc/amd/vermeer/chip.c                    |  1 +
+ src/soc/amd/vermeer/chipset.cb                |  1 +
+ 8 files changed, 42 insertions(+)
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/hda_verb.c
+
+diff --git a/src/include/device/pci_ids.h b/src/include/device/pci_ids.h
+index 37d87982dd..0aa66ff70e 100644
+--- a/src/include/device/pci_ids.h
++++ b/src/include/device/pci_ids.h
+@@ -593,6 +593,7 @@
+ #define PCI_DID_AMD_FAM17H_MODELA0H_PCIE_GPP_BUSABC		0x14B9
+ #define PCI_DID_AMD_FAM17H_ACP					0x15E2
+ #define PCI_DID_AMD_FAM17H_HDA1					0x15E3
++#define PCI_DID_AMD_FAM17H_MODEL71H_HDA				0x1487
+ #define PCI_DID_AMD_FAM17H_MODEL18H_XHCI0			0x15E0
+ #define PCI_DID_AMD_FAM17H_MODEL18H_XHCI1			0x15E1
+ #define PCI_DID_AMD_FAM17H_MODEL20H_XHCI0			0x15E5
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+index 6186058b1c..8f8fb13167 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+@@ -5,6 +5,7 @@ if BOARD_GIGABYTE_B550_AORUS_ELITE_V2
+ config BOARD_SPECIFIC_OPTIONS
+ 	def_bool y
+ 	select ACPI_S1_NOT_SUPPORTED
++	select AZALIA_HDA_CODEC_SUPPORT
+ 	select BOARD_ROMSIZE_KB_16384
+ 	select DRIVERS_AMD_PROMONTORY19
+ 	select NO_UART_ON_SUPERIO
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+index d788a6659b..47b94b17d1 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+@@ -24,6 +24,9 @@ chip soc/amd/vermeer
+ 			device ref xhci on
+ 				subsystemid 0x1458 0x5007
+ 			end
++			device ref hda on
++				subsystemid 0x1458 0xa0cf
++			end
+ 		end
+ 		# The board has no SATA ports of the CPU.
+ 		device ref internal_bridge_8_2 off end
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/hda_verb.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/hda_verb.c
+new file mode 100644
+index 0000000000..a8603a6f13
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/hda_verb.c
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <device/azalia_device.h>
++
++static const u32 realtek_alcs1200a_verbs[] = {
++	AZALIA_SUBVENDOR(0, 0x1458a0cf),
++	AZALIA_RESET(0x01),
++	AZALIA_PIN_CFG(0, 0x11, 0x403fc540),
++	AZALIA_PIN_CFG(0, 0x14, 0x01014010),
++	AZALIA_PIN_CFG(0, 0x15, 0x01011012),
++	AZALIA_PIN_CFG(0, 0x16, 0x01016011),
++	AZALIA_PIN_CFG(0, 0x17, 0x411111f0),
++	AZALIA_PIN_CFG(0, 0x18, 0x01a19040),
++	AZALIA_PIN_CFG(0, 0x19, 0x02a19050),
++	AZALIA_PIN_CFG(0, 0x1a, 0x0181304f),
++	AZALIA_PIN_CFG(0, 0x1b, 0x02214020),
++	AZALIA_PIN_CFG(0, 0x1e, 0x01452130),
++};
++
++const u32 pc_beep_verbs[] = {};
++
++static struct azalia_codec mainboard_azalia_codecs[] = {
++	{
++		.name         = "Realtek ALCS1200A",
++		.vendor_id    = 0x10ec0b00,
++		.subsystem_id = 0x1458a0cf,
++		.address      = 0,
++		.verbs        = realtek_alcs1200a_verbs,
++		.verb_count   = ARRAY_SIZE(realtek_alcs1200a_verbs),
++	},
++};
++
++AZALIA_ARRAY_SIZES;
+diff --git a/src/soc/amd/common/block/hda/hda.c b/src/soc/amd/common/block/hda/hda.c
+index 437b56d7f9..491962b2e4 100644
+--- a/src/soc/amd/common/block/hda/hda.c
++++ b/src/soc/amd/common/block/hda/hda.c
+@@ -10,6 +10,7 @@ static const unsigned short pci_device_ids[] = {
+ 	PCI_DID_AMD_SB900_HDA,
+ 	PCI_DID_AMD_CZ_HDA,
+ 	PCI_DID_AMD_FAM17H_HDA1,
++	PCI_DID_AMD_FAM17H_MODEL71H_HDA,
+ 	0
+ };
+ 
+diff --git a/src/soc/amd/vermeer/Kconfig b/src/soc/amd/vermeer/Kconfig
+index 1b62ced77b..3bc7adfcc9 100644
+--- a/src/soc/amd/vermeer/Kconfig
++++ b/src/soc/amd/vermeer/Kconfig
+@@ -35,6 +35,7 @@ config SOC_AMD_VERMEER
+ 	select SOC_AMD_COMMON_BLOCK_CUSTOM_AP_START
+ 	select SOC_AMD_COMMON_BLOCK_DATA_FABRIC
+ 	select SOC_AMD_COMMON_BLOCK_DATA_FABRIC_DOMAIN
++	select SOC_AMD_COMMON_BLOCK_HDA
+ 	select SOC_AMD_COMMON_BLOCK_I2C
+ 	select SOC_AMD_COMMON_BLOCK_I2C_PAD_CTRL
+ 	select SOC_AMD_COMMON_BLOCK_IOMMU
+diff --git a/src/soc/amd/vermeer/chip.c b/src/soc/amd/vermeer/chip.c
+index 8f61cfae07..d44dd60d19 100644
+--- a/src/soc/amd/vermeer/chip.c
++++ b/src/soc/amd/vermeer/chip.c
+@@ -94,6 +94,7 @@ static void set_subsystem_id(const struct device *dev)
+ static void soc_final(void *chip_info)
+ {
+ 	set_subsystem_id(DEV_PTR(xhci));
++	set_subsystem_id(DEV_PTR(hda));
+ 	vermeer_speed_up_chipset_link();
+ 	vermeer_hide_unused_bridges();
+ }
+diff --git a/src/soc/amd/vermeer/chipset.cb b/src/soc/amd/vermeer/chipset.cb
+index 68364d8dca..2c2b17c8ef 100644
+--- a/src/soc/amd/vermeer/chipset.cb
++++ b/src/soc/amd/vermeer/chipset.cb
+@@ -40,6 +40,7 @@ chip soc/amd/vermeer
+ 			ops amd_internal_pcie_gpp_ops
+ 			device pci 00.2 alias ptdma_1 off end
+ 			device pci 00.3 alias xhci off ops xhci_pci_ops end
++			device pci 00.4 alias hda off end
+ 		end
+ 		device pci 08.2 alias internal_bridge_8_2 on ops amd_internal_pcie_gpp_ops end
+ 		device pci 08.3 alias internal_bridge_8_3 on ops amd_internal_pcie_gpp_ops end
+-- 
+2.56.1
+

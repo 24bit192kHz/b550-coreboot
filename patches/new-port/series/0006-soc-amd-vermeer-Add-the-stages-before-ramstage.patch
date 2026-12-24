@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 13:09:36 +0300
+Subject: [PATCH] soc/amd/vermeer: Add the stages before ramstage
+
+The FCH of Vermeer and its register layout are the same as on Picasso.
+Use Picasso's headers, list of interrupts, GPIO, UART and early FCH code
+instead of copies.
+
+The PSP has trained the DRAM, so romstage only has to find the top of
+the memory for CBMEM. TSEG is right below TOP_MEM. It gets its size with
+the SMM support in a following change.
+
+All I2C controllers are switched on. An OS that finds one of them off
+leaves it off, and the vendor firmware of an AM4 board hangs at the next
+start if it needs the controller.
+
+The SPI speed and mode for the PSP are in the same fields of the
+Embedded Firmware Structure as on Renoir and Cezanne.
+---
+ src/soc/amd/common/block/psp/psp_efs.c        |  3 +-
+ src/soc/amd/vermeer/Kconfig                   | 40 ++++++++++++++
+ src/soc/amd/vermeer/Makefile.mk               | 27 +++++++---
+ src/soc/amd/vermeer/aoac.c                    | 25 +++++++++
+ src/soc/amd/vermeer/chip.h                    | 13 +++++
+ src/soc/amd/vermeer/chipset.cb                | 13 ++++-
+ src/soc/amd/vermeer/i2c.c                     | 54 +++++++++++++++++++
+ .../vermeer/include/soc/amd_pci_int_defs.h    |  3 --
+ src/soc/amd/vermeer/include/soc/pci_devs.h    |  3 ++
+ src/soc/amd/vermeer/include/soc/soc_chip.h    |  8 +++
+ src/soc/amd/vermeer/romstage.c                | 12 +++++
+ 11 files changed, 190 insertions(+), 11 deletions(-)
+ create mode 100644 src/soc/amd/vermeer/aoac.c
+ create mode 100644 src/soc/amd/vermeer/i2c.c
+ delete mode 100644 src/soc/amd/vermeer/include/soc/amd_pci_int_defs.h
+ create mode 100644 src/soc/amd/vermeer/include/soc/soc_chip.h
+ create mode 100644 src/soc/amd/vermeer/romstage.c
+
+diff --git a/src/soc/amd/common/block/psp/psp_efs.c b/src/soc/amd/common/block/psp/psp_efs.c
+index 84632b4168..e4e306f7f8 100644
+--- a/src/soc/amd/common/block/psp/psp_efs.c
++++ b/src/soc/amd/common/block/psp/psp_efs.c
+@@ -25,7 +25,8 @@ bool read_efs_spi_settings(uint8_t *mode, uint8_t *speed)
+ 			*mode = efs->spi_readmode_f17_mod_00_2f;
+ 			*speed = efs->spi_fastspeed_f17_mod_00_2f;
+ 			ret = true;
+-		} else if (CONFIG(SOC_AMD_CEZANNE) || CONFIG(SOC_AMD_MENDOCINO)) {
++		} else if (CONFIG(SOC_AMD_CEZANNE) || CONFIG(SOC_AMD_MENDOCINO) ||
++			   CONFIG(SOC_AMD_VERMEER)) {
+ 			*mode = efs->spi_readmode_f17_mod_30_3f;
+ 			*speed = efs->spi_fastspeed_f17_mod_30_3f;
+ 			ret = true;
+diff --git a/src/soc/amd/vermeer/Kconfig b/src/soc/amd/vermeer/Kconfig
+index 5a61e3cfc0..c9d19afb34 100644
+--- a/src/soc/amd/vermeer/Kconfig
++++ b/src/soc/amd/vermeer/Kconfig
+@@ -3,14 +3,44 @@
+ config SOC_AMD_VERMEER
+ 	bool
+ 	select ARCH_X86
++	select BOOT_DEVICE_SUPPORTS_WRITES if BOOT_DEVICE_SPI_FLASH
+ 	select DRAM_SUPPORT_DDR4
++	select GENERIC_GPIO_LIB
++	select HAVE_CF9_RESET
++	select HAVE_EM100_SUPPORT
++	select IDT_IN_EVERY_STAGE
++	select PROVIDES_ROM_SHARING
++	select RTC
+ 	select SOC_AMD_COMMON
++	select SOC_AMD_COMMON_BLOCK_ACPI
++	select SOC_AMD_COMMON_BLOCK_ACPIMMIO
++	select SOC_AMD_COMMON_BLOCK_ACPIMMIO_PM_IO_ACCESS
++	select SOC_AMD_COMMON_BLOCK_AOAC
++	select SOC_AMD_COMMON_BLOCK_BANKED_GPIOS
++	select SOC_AMD_COMMON_BLOCK_CONFIG
++	select SOC_AMD_COMMON_BLOCK_CPUFREQ_FAM17H_19H
+ 	select SOC_AMD_COMMON_BLOCK_DATA_FABRIC
+ 	select SOC_AMD_COMMON_BLOCK_DATA_FABRIC_DOMAIN
++	select SOC_AMD_COMMON_BLOCK_I2C
++	select SOC_AMD_COMMON_BLOCK_I2C_PAD_CTRL
++	select SOC_AMD_COMMON_BLOCK_LPC
+ 	select SOC_AMD_COMMON_BLOCK_NONCAR
+ 	select SOC_AMD_COMMON_BLOCK_PCI
++	select SOC_AMD_COMMON_BLOCK_PCI_MMCONF
+ 	select SOC_AMD_COMMON_BLOCK_PCIE_GPP_DRIVER
++	select SOC_AMD_COMMON_BLOCK_PM
++	select SOC_AMD_COMMON_BLOCK_PM_CHIPSET_STATE_SAVE
++	select SOC_AMD_COMMON_BLOCK_PSP_GEN2
++	select SOC_AMD_COMMON_BLOCK_RESET
++	select SOC_AMD_COMMON_BLOCK_SMBUS
++	select SOC_AMD_COMMON_BLOCK_SMI
++	select SOC_AMD_COMMON_BLOCK_SPI
++	select SOC_AMD_COMMON_BLOCK_TSC
++	select SOC_AMD_COMMON_BLOCK_UART
++	select SOC_AMD_COMMON_BLOCK_UCODE
++	select SOC_AMD_COMMON_ROMSTAGE_LEGACY_DMA_FIXUP
+ 	select SSE2
++	select X86_AMD_FIXED_MTRRS
+ 	help
+ 	  AMD Ryzen 5000 desktop processors (Vermeer, Family 19h Model 21h).
+ 
+@@ -68,4 +98,14 @@ config SMM_TSEG_SIZE
+ 	default 0x800000 if HAVE_SMI_HANDLER
+ 	default 0x0
+ 
++config CONSOLE_UART_BASE_ADDRESS
++	depends on CONSOLE_SERIAL && AMD_SOC_CONSOLE_UART
++	hex
++	default 0xfedc9000 if UART_FOR_CONSOLE = 0
++	default 0xfedca000 if UART_FOR_CONSOLE = 1
++
++config DRIVERS_I2C_DESIGNWARE_CLOCK_MHZ
++	int
++	default 150
++
+ endif # SOC_AMD_VERMEER
+diff --git a/src/soc/amd/vermeer/Makefile.mk b/src/soc/amd/vermeer/Makefile.mk
+index ab5836d6b2..0ea7738658 100644
+--- a/src/soc/amd/vermeer/Makefile.mk
++++ b/src/soc/amd/vermeer/Makefile.mk
+@@ -2,13 +2,28 @@
+ 
+ ifeq ($(CONFIG_SOC_AMD_VERMEER),y)
+ 
+-ramstage-y += apob.c
+-ramstage-y += chip.c
+-ramstage-y += memmap.c
+-ramstage-y += pci_windows.c
+-ramstage-y += root_complex.c
+-smm-y += root_complex.c
++# Beware that all-y also adds the compilation unit to verstage on PSP
++all-y		+= aoac.c
++all-y		+= i2c.c
++
++# all_x86-y adds the compilation unit to all stages that run on the x86 cores
++all_x86-y	+= ../picasso/gpio.c
++all_x86-y	+= ../picasso/uart.c
++
++bootblock-y	+= ../picasso/early_fch.c
++
++romstage-y	+= romstage.c
++
++ramstage-y	+= apob.c
++ramstage-y	+= chip.c
++ramstage-y	+= memmap.c
++ramstage-y	+= pci_windows.c
++ramstage-y	+= root_complex.c
++
++smm-y		+= root_complex.c
+ 
+ CPPFLAGS_common += -I$(src)/soc/amd/vermeer/include
++# The FCH and the pins are the same as on Picasso.
++CPPFLAGS_common += -I$(src)/soc/amd/picasso/include
+ 
+ endif
+diff --git a/src/soc/amd/vermeer/aoac.c b/src/soc/amd/vermeer/aoac.c
+new file mode 100644
+index 0000000000..2365305585
+--- /dev/null
++++ b/src/soc/amd/vermeer/aoac.c
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <amdblocks/aoac.h>
++#include <soc/aoac_defs.h>
++#include <types.h>
++
++/* Devices that the early FCH setup switches on */
++static const unsigned int aoac_devs[] = {
++	FCH_AOAC_DEV_AMBA,
++	/* An OS leaves a controller off that it finds off, and the vendor firmware needs them. */
++	FCH_AOAC_DEV_I2C0,
++	FCH_AOAC_DEV_I2C1,
++	FCH_AOAC_DEV_I2C2,
++	FCH_AOAC_DEV_I2C3,
++	FCH_AOAC_DEV_ESPI,
++#if CONFIG(AMD_SOC_CONSOLE_UART)
++	FCH_AOAC_UART_FOR_CONSOLE,
++#endif
++};
++
++const unsigned int *soc_get_aoac_devices(size_t *num)
++{
++	*num = ARRAY_SIZE(aoac_devs);
++	return aoac_devs;
++}
+diff --git a/src/soc/amd/vermeer/chip.h b/src/soc/amd/vermeer/chip.h
+index 506ea91460..bc7336179b 100644
+--- a/src/soc/amd/vermeer/chip.h
++++ b/src/soc/amd/vermeer/chip.h
+@@ -3,10 +3,23 @@
+ #ifndef VERMEER_CHIP_H
+ #define VERMEER_CHIP_H
+ 
++#include <amdblocks/chip.h>
++#include <amdblocks/i2c.h>
++#include <drivers/i2c/designware/dw_i2c.h>
++#include <soc/iomap.h>
+ #include <types.h>
+ 
+ struct soc_amd_vermeer_config {
++	struct soc_amd_common_config common_config;
++
+ 	bool above_4g_mmio;
++
++	/* Bit mask of the I2C buses to reset by toggling SCL, see soc/i2c.h */
++	uint8_t i2c_scl_reset;
++	struct dw_i2c_bus_config i2c[I2C_CTRLR_COUNT];
++	struct i2c_pad_control i2c_pad[I2C_CTRLR_COUNT];
+ };
+ 
++typedef struct soc_amd_vermeer_config soc_amd_config_t;
++
+ #endif /* VERMEER_CHIP_H */
+diff --git a/src/soc/amd/vermeer/chipset.cb b/src/soc/amd/vermeer/chipset.cb
+index fbeb48ae86..fd33693657 100644
+--- a/src/soc/amd/vermeer/chipset.cb
++++ b/src/soc/amd/vermeer/chipset.cb
+@@ -2,7 +2,7 @@ chip soc/amd/vermeer
+ 	device cpu_cluster 0 on
+ 		ops amd_cpu_bus_ops
+ 	end
+-	device domain 0 on
++	device domain 0 alias domain_0 on
+ 		ops vermeer_pci_domain_ops
+ 		device pci 00.0 alias gnb on ops vermeer_root_complex_operations end
+ 		device pci 00.2 alias iommu off end
+@@ -36,6 +36,10 @@ chip soc/amd/vermeer
+ 		device pci 08.2 alias internal_bridge_8_2 on ops amd_internal_pcie_gpp_ops end
+ 		device pci 08.3 alias internal_bridge_8_3 on ops amd_internal_pcie_gpp_ops end
+ 
++		device pci 14.0 alias smbus on ops amd_smbus_ops end
++		device pci 14.3 alias lpc_bridge on ops amd_lpc_ops end
++		device pci 14.6 alias sdhci off end
++
+ 		device pci 18.0 alias data_fabric_0 on ops amd_data_fabric_ops end
+ 		device pci 18.1 alias data_fabric_1 on ops amd_data_fabric_ops end
+ 		device pci 18.2 alias data_fabric_2 on ops amd_data_fabric_ops end
+@@ -45,4 +49,11 @@ chip soc/amd/vermeer
+ 		device pci 18.6 alias data_fabric_6 on ops amd_data_fabric_ops end
+ 		device pci 18.7 alias data_fabric_7 on ops amd_data_fabric_ops end
+ 	end
++
++	device mmio 0xfedc2000 alias i2c_0 off ops soc_amd_i2c_mmio_ops end
++	device mmio 0xfedc3000 alias i2c_1 off ops soc_amd_i2c_mmio_ops end
++	device mmio 0xfedc4000 alias i2c_2 off ops soc_amd_i2c_mmio_ops end
++	device mmio 0xfedc5000 alias i2c_3 off ops soc_amd_i2c_mmio_ops end
++	device mmio 0xfedc9000 alias uart_0 off ops amd_uart_mmio_ops end
++	device mmio 0xfedca000 alias uart_1 off ops amd_uart_mmio_ops end
+ end
+diff --git a/src/soc/amd/vermeer/i2c.c b/src/soc/amd/vermeer/i2c.c
+new file mode 100644
+index 0000000000..d76c333db8
+--- /dev/null
++++ b/src/soc/amd/vermeer/i2c.c
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <amdblocks/i2c.h>
++#include <soc/i2c.h>
++#include <soc/iomap.h>
++#include <static.h>
++#include <types.h>
++#include "chip.h"
++
++/* Table to switch SCL pins to outputs to initially reset the I2C peripherals */
++static const struct soc_i2c_scl_pin i2c_scl_pins[] = {
++	I2C_RESET_SCL_PIN(I2C2_SCL_PIN, GPIO_I2C2_SCL),
++	I2C_RESET_SCL_PIN(I2C3_SCL_PIN, GPIO_I2C3_SCL),
++};
++
++static const struct soc_i2c_ctrlr_info i2c_ctrlr[I2C_CTRLR_COUNT] = {
++	{ I2C_MASTER_MODE, APU_I2C0_BASE, "I2C0" },
++	{ I2C_MASTER_MODE, APU_I2C1_BASE, "I2C1" },
++	{ I2C_MASTER_MODE, APU_I2C2_BASE, "I2C2" },
++	{ I2C_MASTER_MODE, APU_I2C3_BASE, "I2C3" }
++};
++
++void reset_i2c_peripherals(void)
++{
++	const struct soc_amd_vermeer_config *cfg = config_of_soc();
++	struct soc_i2c_peripheral_reset_info reset_info;
++
++	reset_info.i2c_scl_reset_mask = cfg->i2c_scl_reset & GPIO_I2C_MASK;
++	reset_info.i2c_scl = i2c_scl_pins;
++	reset_info.num_pins = ARRAY_SIZE(i2c_scl_pins);
++	sb_reset_i2c_peripherals(&reset_info);
++}
++
++void soc_i2c_misc_init(unsigned int bus, const struct dw_i2c_bus_config *cfg)
++{
++	const struct soc_amd_vermeer_config *config = config_of_soc();
++
++	if (bus < ARRAY_SIZE(config->i2c_pad))
++		fch_i2c_pad_init(bus, cfg->speed, &config->i2c_pad[bus]);
++}
++
++const struct soc_i2c_ctrlr_info *soc_get_i2c_ctrlr_info(size_t *num_ctrlrs)
++{
++	*num_ctrlrs = ARRAY_SIZE(i2c_ctrlr);
++	return i2c_ctrlr;
++}
++
++const struct dw_i2c_bus_config *soc_get_i2c_bus_config(size_t *num_buses)
++{
++	const struct soc_amd_vermeer_config *config = config_of_soc();
++
++	*num_buses = ARRAY_SIZE(config->i2c);
++	return config->i2c;
++}
+diff --git a/src/soc/amd/vermeer/include/soc/amd_pci_int_defs.h b/src/soc/amd/vermeer/include/soc/amd_pci_int_defs.h
+deleted file mode 100644
+index ead147b31d..0000000000
+--- a/src/soc/amd/vermeer/include/soc/amd_pci_int_defs.h
++++ /dev/null
+@@ -1,3 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-
+-#include <amdblocks/amd_pci_int_defs_czn.h>
+diff --git a/src/soc/amd/vermeer/include/soc/pci_devs.h b/src/soc/amd/vermeer/include/soc/pci_devs.h
+index 74b7b86eb2..9356092399 100644
+--- a/src/soc/amd/vermeer/include/soc/pci_devs.h
++++ b/src/soc/amd/vermeer/include/soc/pci_devs.h
+@@ -4,8 +4,11 @@
+ #define AMD_VERMEER_PCI_DEVS_H
+ 
+ #include <amdblocks/pci_devs.h>
++#include <device/pci_def.h>
+ 
+ #define SOC_GNB_DEV		_SOC_DEV(0, 0)
++#define SMBUS_DEVFN		PCI_DEVFN(0x14, 0)
++#define SOC_LPC_DEV		_SOC_DEV(0x14, 3)
+ #define DF_DEV			0x18
+ 
+ #endif /* AMD_VERMEER_PCI_DEVS_H */
+diff --git a/src/soc/amd/vermeer/include/soc/soc_chip.h b/src/soc/amd/vermeer/include/soc/soc_chip.h
+new file mode 100644
+index 0000000000..dd4853307e
+--- /dev/null
++++ b/src/soc/amd/vermeer/include/soc/soc_chip.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef AMD_VERMEER_SOC_CHIP_H
++#define AMD_VERMEER_SOC_CHIP_H
++
++#include "../../chip.h"
++
++#endif /* AMD_VERMEER_SOC_CHIP_H */
+diff --git a/src/soc/amd/vermeer/romstage.c b/src/soc/amd/vermeer/romstage.c
+new file mode 100644
+index 0000000000..b7a1d12af3
+--- /dev/null
++++ b/src/soc/amd/vermeer/romstage.c
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <cbmem.h>
++#include <commonlib/helpers.h>
++#include <cpu/amd/mtrr.h>
++
++/* TSEG is at the top of the memory below 4 GiB and aligned to its size. */
++uintptr_t cbmem_top_chipset(void)
++{
++	return ALIGN_DOWN(get_top_of_mem_below_4gb() - CONFIG_SMM_TSEG_SIZE,
++			  CONFIG_SMM_TSEG_SIZE);
++}
+-- 
+2.56.1
+

@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 13:09:36 +0300
+Subject: [PATCH] mb/gigabyte: Add B550 AORUS ELITE V2
+
+This is an AM4 mainboard with a B550 chipset, an ITE IT8688E and a 32
+MiB SPI flash chip. Add the GPIOs, the interrupt routing and the ACPI
+table. The PCIe slots and the other devices follow with their drivers.
+
+The PSP of a Ryzen 5000 processor reads its firmware from the upper 16
+MiB of the chip, so build an image of this size for that half.
+
+Enable resizable BARs of up to 64 GiB and MMIO above 4 GiB, which
+graphics cards for this board use.
+
+GPIO 26 is a common reset for all PCIe devices. It has to be released
+before the PCIe links are trained.
+---
+ .../gigabyte/b550_aorus_elite_v2/Kconfig      | 29 +++++++++
+ .../gigabyte/b550_aorus_elite_v2/Kconfig.name |  4 ++
+ .../gigabyte/b550_aorus_elite_v2/Makefile.mk  |  5 ++
+ .../b550_aorus_elite_v2/board_info.txt        |  7 +++
+ .../gigabyte/b550_aorus_elite_v2/bootblock.c  | 10 ++++
+ .../b550_aorus_elite_v2/devicetree.cb         | 19 ++++++
+ .../gigabyte/b550_aorus_elite_v2/dsdt.asl     | 15 +++++
+ .../gigabyte/b550_aorus_elite_v2/mainboard.c  | 59 +++++++++++++++++++
+ 8 files changed, 148 insertions(+)
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig.name
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/board_info.txt
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/dsdt.asl
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
+
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+new file mode 100644
+index 0000000000..75798bcda3
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+@@ -0,0 +1,29 @@
++## SPDX-License-Identifier: GPL-2.0-only
++
++if BOARD_GIGABYTE_B550_AORUS_ELITE_V2
++
++config BOARD_SPECIFIC_OPTIONS
++	def_bool y
++	select ACPI_S1_NOT_SUPPORTED
++	select BOARD_ROMSIZE_KB_16384
++	select NO_UART_ON_SUPERIO
++	select PCIEXP_SUPPORT_RESIZABLE_BARS
++	select SOC_AMD_VERMEER
++	select SPI_FLASH_MACRONIX
++
++config MAINBOARD_DIR
++	default "gigabyte/b550_aorus_elite_v2"
++
++config MAINBOARD_PART_NUMBER
++	default "B550 AORUS ELITE V2"
++
++config MAINBOARD_SMBIOS_MANUFACTURER
++	default "Gigabyte Technology Co., Ltd."
++
++config ALWAYS_ALLOW_ABOVE_4G_ALLOCATION
++	default y
++
++config PCIEXP_DEFAULT_MAX_RESIZABLE_BAR_BITS
++	default 36
++
++endif
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig.name b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig.name
+new file mode 100644
+index 0000000000..ff354a3a83
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig.name
+@@ -0,0 +1,4 @@
++## SPDX-License-Identifier: GPL-2.0-only
++
++config BOARD_GIGABYTE_B550_AORUS_ELITE_V2
++	bool "B550 AORUS ELITE V2"
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk b/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk
+new file mode 100644
+index 0000000000..c013833be5
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk
+@@ -0,0 +1,5 @@
++## SPDX-License-Identifier: GPL-2.0-only
++
++bootblock-y += bootblock.c
++
++ramstage-y += mainboard.c
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/board_info.txt b/src/mainboard/gigabyte/b550_aorus_elite_v2/board_info.txt
+new file mode 100644
+index 0000000000..4bd2ead393
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/board_info.txt
+@@ -0,0 +1,7 @@
++Category: desktop
++Board URL: https://www.gigabyte.com/Motherboard/B550-AORUS-ELITE-V2-rev-10
++ROM IC: MX25U25643G (1.8 V)
++ROM package: WSON-8
++ROM socketed: no
++Flashrom support: y
++Release year: 2020
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c
+new file mode 100644
+index 0000000000..49b58ea0bd
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <amdblocks/lpc.h>
++#include <bootblock_common.h>
++
++void bootblock_mainboard_early_init(void)
++{
++	/* IT8688E */
++	lpc_enable_sio_decode(LPC_SELECT_SIO_2E2F);
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+new file mode 100644
+index 0000000000..67c4a9286b
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+@@ -0,0 +1,19 @@
++## SPDX-License-Identifier: GPL-2.0-only
++
++chip soc/amd/vermeer
++
++	register "above_4g_mmio" = "true"
++
++	device domain 0 on
++		subsystemid 0x1458 0x5001 inherit
++		device ref iommu on end
++		device ref internal_bridge_8_1 on
++		end
++		# The board has no SATA ports of the CPU.
++		device ref internal_bridge_8_2 off end
++		device ref internal_bridge_8_3 off end
++
++		device ref lpc_bridge on
++		end
++	end
++end
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/dsdt.asl b/src/mainboard/gigabyte/b550_aorus_elite_v2/dsdt.asl
+new file mode 100644
+index 0000000000..ac08703bea
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/dsdt.asl
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <acpi/acpi.h>
++DefinitionBlock (
++	"dsdt.aml",
++	"DSDT",
++	ACPI_DSDT_REV_2,
++	OEM_ID,
++	ACPI_TABLE_CREATOR,
++	0x00010001
++)
++{
++	#include <acpi/dsdt_top.asl>
++	#include <soc.asl>
++}
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
+new file mode 100644
+index 0000000000..1c473f273f
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <amdblocks/acpi.h>
++#include <amdblocks/amd_pci_util.h>
++#include <amdblocks/gpio.h>
++#include <commonlib/helpers.h>
++#include <device/device.h>
++#include <gpio.h>
++#include <types.h>
++
++static const struct soc_amd_gpio gpio_table[] = {
++	PAD_GPO(GPIO_3, LOW),			/* M2A_CPU reset */
++	PAD_NF(GPIO_17, USB_OC1_L, PULL_NONE),
++	PAD_NFO(GPIO_26, PCIE_RST_L, HIGH),	/* Common reset, besides the three below */
++	PAD_NF(GPIO_91, SPKR, PULL_NONE),
++	PAD_NF(GPIO_115, CLK_REQ1_L, PULL_UP),
++	PAD_GPO(GPIO_136, LOW),			/* PCIEX16 reset */
++	PAD_GPO(GPIO_140, HIGH),		/* B550 reset */
++};
++
++static const struct fch_irq_routing fch_irq_map[] = {
++	{ PIRQ_A,	12,		PIRQ_NC },
++	{ PIRQ_B,	14,		PIRQ_NC },
++	{ PIRQ_C,	15,		PIRQ_NC },
++	{ PIRQ_D,	12,		PIRQ_NC },
++	{ PIRQ_E,	14,		PIRQ_NC },
++	{ PIRQ_F,	15,		PIRQ_NC },
++	{ PIRQ_G,	12,		PIRQ_NC },
++	{ PIRQ_H,	14,		PIRQ_NC },
++
++	{ PIRQ_SCI,	ACPI_SCI_IRQ,	ACPI_SCI_IRQ },
++	{ PIRQ_SATA,	PIRQ_NC,	PIRQ_NC },
++	{ PIRQ_GPIO,	11,		11 },
++	{ PIRQ_I2C0,	PIRQ_NC,	PIRQ_NC },
++	{ PIRQ_I2C1,	PIRQ_NC,	PIRQ_NC },
++	{ PIRQ_I2C2,	PIRQ_NC,	PIRQ_NC },
++	{ PIRQ_I2C3,	PIRQ_NC,	PIRQ_NC },
++	{ PIRQ_UART0,	PIRQ_NC,	PIRQ_NC },
++	{ PIRQ_UART1,	PIRQ_NC,	PIRQ_NC },
++
++	/* The MISC registers are not interrupt numbers */
++	{ PIRQ_MISC,	0xfa,		0x00 },
++	{ PIRQ_MISC0,	0x91,		0x00 },
++};
++
++const struct fch_irq_routing *mb_get_fch_irq_mapping(size_t *length)
++{
++	*length = ARRAY_SIZE(fch_irq_map);
++	return fch_irq_map;
++}
++
++static void mainboard_init(void *chip_info)
++{
++	gpio_configure_pads(gpio_table, ARRAY_SIZE(gpio_table));
++}
++
++struct chip_operations mainboard_ops = {
++	.init = mainboard_init,
++};
+-- 
+2.56.1
+

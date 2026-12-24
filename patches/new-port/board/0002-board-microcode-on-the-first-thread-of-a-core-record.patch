@@ -1,8 +1,8 @@
-From 5924925c396deadf2df9872d142168b703ee2a06 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: 24bit192khz <noreply@localhost>
 Date: Thu, 24 Dec 2026 08:21:53 +0300
-Subject: [PATCH 2/4] board: microcode on the first thread of a core, record
- from the bootblock
+Subject: [PATCH] board: microcode on the first thread of a core, record from
+ the bootblock
 
 ---
  .../gigabyte/b550_aorus_elite_v2/bootblock.c  |  2 +-
@@ -12,10 +12,10 @@ Subject: [PATCH 2/4] board: microcode on the first thread of a core, record
  4 files changed, 26 insertions(+), 35 deletions(-)
 
 diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c
-index 186a52bdc1..c437f2d5b4 100644
+index 43eaae4abc..b679e7b793 100644
 --- a/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c
 +++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/bootblock.c
-@@ -18,7 +18,7 @@ void bootblock_mainboard_init(void)
+@@ -15,7 +15,7 @@ void bootblock_mainboard_init(void)
  	if (!CONFIG(B550_DUAL))
  		return;
  
@@ -146,3 +146,6 @@ index 1a4f080ef1..25158eacf5 100644
  	if (!amd_microcode_update_needed(ucode))
  		return;
  
+-- 
+2.56.1
+

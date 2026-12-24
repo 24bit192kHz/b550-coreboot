@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 13:09:39 +0300
+Subject: [PATCH] util/amdfwread: Add an option to extract the firmware files
+
+Some boards need PSP firmware that is not in 3rdparty/amd_blobs, but
+part of every vendor BIOS image. With --extract the programs in the PSP
+and BIOS directories become files, named after their type, subprogram
+and instance, ready to be listed in a fw.cfg. The x86 firmware is left
+out, because the directory only has its uncompressed size. The firmware
+of a B550 or X570 chipset has its own pointer and is saved too.
+
+Vendor images often have one set of directories per CPU generation.
+--psp-id picks one.
+
+TEST=Extracted the 81 entries for PSP ID 0xbc0b0500 from the BIOS F20c
+of a Gigabyte B550 AORUS ELITE V2. Their content is the same as what a
+separate script reads at the offsets in the directories.
+---
+ util/amdfwtool/amdfwread.c | 113 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 113 insertions(+)
+
+diff --git a/util/amdfwtool/amdfwread.c b/util/amdfwtool/amdfwread.c
+index 9248911afa..dd648ad77f 100644
+--- a/util/amdfwtool/amdfwread.c
++++ b/util/amdfwtool/amdfwread.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ #include <getopt.h>
++#include <limits.h>
+ #include <stddef.h>
+ #include <stdio.h>
+ #include <stdint.h>
+@@ -286,6 +287,94 @@ static bool walk_efs_list_callback(const struct psp_dir_region *dir_rdev,
+ 	return true;
+ }
+ 
++static bool save_region(const struct region_device *root, size_t offset, size_t size,
++			const char *dir, const char *name)
++{
++	char path[PATH_MAX];
++	const void *data = rdev_mmap(root, offset, size);
++	FILE *out;
++	bool ok;
++
++	if (!data) {
++		ERR("%s at 0x%zx with 0x%zx bytes is outside of the image\n", name, offset, size);
++		return false;
++	}
++
++	snprintf(path, sizeof(path), "%s/%s", dir, name);
++	out = fopen(path, "wb");
++	ok = out && fwrite(data, size, 1, out) == 1;
++	if (out && fclose(out))
++		ok = false;
++	if (!ok)
++		ERR("Failed to write %s\n", path);
++
++	rdev_munmap(root, (void *)data);
++	return ok;
++}
++
++static bool walk_efs_extract_callback(const struct psp_dir_region *dir_rdev,
++				      const size_t level,
++				      const size_t index,
++				      const union psp_dir_entry *entry,
++				      void *user_data)
++{
++	(void) level;
++	(void) index;
++	enum psp_dir_type next_dir_type;
++	char name[32];
++	size_t size;
++
++	if (psp_entry_is_table_pointer(dir_rdev, entry, 0, &next_dir_type))
++		return true;
++
++	if (dir_rdev->type == PSP_DIR_PSP) {
++		size = entry->psp.size;
++		snprintf(name, sizeof(name), "psp_%02x_%u_%u.bin", entry->psp.type,
++			 entry->psp.subprog, entry->psp.inst);
++	} else if (dir_rdev->type == PSP_DIR_BIOS) {
++		/* The x86 firmware is compressed and only its uncompressed size is known. */
++		if (entry->bios.type == AMD_BIOS_BIN)
++			return true;
++		size = entry->bios.size;
++		snprintf(name, sizeof(name), "bios_%02x_%u_%u.bin", entry->bios.type,
++			 entry->bios.subprog, entry->bios.inst);
++	} else {
++		return true;
++	}
++
++	/* The soft fuses are a value and the APOB is an address in DRAM. */
++	if (size == 0 || size == UINT32_MAX)
++		return true;
++
++	return save_region(psp_dir_get_root(dir_rdev), psp_dir_entry_offset(dir_rdev, entry),
++			   size, user_data, name);
++}
++
++static bool extract_promontory19(const struct psp_dir_region *rdev_efs, const char *dir)
++{
++	const struct region_device *root = psp_dir_get_root(rdev_efs);
++	const struct embedded_firmware *efs = rdev_mmap_full(psp_dir_get_rdev(rdev_efs));
++	struct {
++		char signature[4];
++		uint32_t size;
++	} header;
++	uint32_t offset;
++
++	offset = efs->promontory19_fw_ptr;
++	if (offset == 0 || offset == UINT32_MAX)
++		return true;
++
++	/* Either a physical address or an offset in the flash */
++	offset &= 16 * MiB - 1;
++	if (rdev_readat(root, &header, offset, sizeof(header)) != sizeof(header) ||
++	    memcmp(header.signature, "_PT_", sizeof(header.signature))) {
++		ERR("No Promontory19 firmware at 0x%x\n", offset);
++		return false;
++	}
++
++	return save_region(root, offset, header.size, dir, "promontory19.bin");
++}
++
+ static void decode_spi_frequency(unsigned int freq)
+ {
+ 	switch (freq) {
+@@ -430,6 +519,8 @@ enum {
+ 	AMDFW_OPT_SOFT_FUSE = 1UL << 0, /* Print Softfuse */
+ 	AMDFW_OPT_RO_LIST = 1UL << 1, /* List entries in AMDFW RO */
+ 	AMDFW_OPT_LIST_ALL = 1UL << 2, /* List all entries */
++	AMDFW_OPT_EXTRACT = 1UL << 3, /* Save all entries as files */
++	AMDFW_OPT_PSP_ID = 1UL << 4, /* Ignore other PSP IDs when extracting */
+ };
+ 
+ static const char optstring[] = {AMDFW_OPT_HELP, AMDFW_OPT_DUMP};
+@@ -440,6 +531,8 @@ static struct option long_options[] = {
+ 	{"soft-fuse", no_argument, 0, AMDFW_OPT_SOFT_FUSE},
+ 	{"ro-list", no_argument, 0, AMDFW_OPT_RO_LIST},
+ 	{"list-all", no_argument, 0, AMDFW_OPT_LIST_ALL},
++	{"extract", required_argument, 0, AMDFW_OPT_EXTRACT},
++	{"psp-id", required_argument, 0, AMDFW_OPT_PSP_ID},
+ 	{0, 0, 0, 0}
+ };
+ 
+@@ -451,11 +544,15 @@ static void print_usage(void)
+ 	printf("--soft-fuse                Print soft fuse value\n");
+ 	printf("--ro-list                  List the programs until a PSP L2 directory is found\n");
+ 	printf("--list-all                 List all programs referenced by the EFS\n");
++	printf("--extract <dir>            Save all programs referenced by the EFS as files\n");
++	printf("--psp-id <id>              Extract only the programs for this PSP ID\n");
+ }
+ 
+ int main(int argc, char **argv)
+ {
+ 	char *fw_file = NULL;
++	char *extract_dir = NULL;
++	uint32_t psp_id = 0;
+ 	int mode_dump = 0;
+ 	ssize_t fw_size;
+ 
+@@ -489,6 +586,14 @@ int main(int argc, char **argv)
+ 			selected_functions |= opt;
+ 			break;
+ 
++		case AMDFW_OPT_EXTRACT:
++			extract_dir = optarg;
++			break;
++
++		case AMDFW_OPT_PSP_ID:
++			psp_id = strtoul(optarg, NULL, 16);
++			break;
++
+ 		default:
+ 			break;
+ 		}
+@@ -581,6 +686,14 @@ int main(int argc, char **argv)
+ 		psp_dir_walk_recursive(&rdev_efs, 0, 0, walk_efs_list_hdr_callback, walk_efs_list_callback, &state);
+ 	}
+ 
++	if (extract_dir &&
++	    (!psp_dir_walk_recursive(&rdev_efs, 0, psp_id, NULL, walk_efs_extract_callback,
++				     extract_dir) ||
++	     !extract_promontory19(&rdev_efs, extract_dir))) {
++		fclose(fw);
++		return 1;
++	}
++
+ 	fclose(fw);
+ 	return 0;
+ }
+-- 
+2.56.1
+

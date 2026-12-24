@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 13:09:37 +0300
+Subject: [PATCH] soc/amd/vermeer: Offer CPPC
+
+Vermeer has no CPPC MSRs. The SMU reads the requests of the OS from
+shared memory, with one block of registers for each thread in the order
+of the APIC IDs. The OS rings a doorbell in the MMIO window of the SMU.
+
+Aleksandre Todadze found the doorbell and the registers for the MSI B450
+GAMING PLUS (https://gitlab.com/Scada04/coreboot-msi-ms7b86).
+
+TEST=Linux uses amd-pstate-epp on a Ryzen 9 5950X and gets a different
+ranking for each core from the SMU.
+---
+ .../bsd/include/commonlib/bsd/cbmem_id.h      |   2 +
+ src/soc/amd/vermeer/Kconfig                   |   2 +
+ src/soc/amd/vermeer/Makefile.mk               |   1 +
+ src/soc/amd/vermeer/cppc.c                    | 142 ++++++++++++++++++
+ src/soc/amd/vermeer/include/soc/cpu.h         |   1 +
+ src/soc/amd/vermeer/include/soc/smu.h         |   3 +
+ src/soc/amd/vermeer/mp.c                      |   1 +
+ 7 files changed, 152 insertions(+)
+ create mode 100644 src/soc/amd/vermeer/cppc.c
+
+diff --git a/src/commonlib/bsd/include/commonlib/bsd/cbmem_id.h b/src/commonlib/bsd/include/commonlib/bsd/cbmem_id.h
+index 8cf7c65cbc..9d23b59bcf 100644
+--- a/src/commonlib/bsd/include/commonlib/bsd/cbmem_id.h
++++ b/src/commonlib/bsd/include/commonlib/bsd/cbmem_id.h
+@@ -94,6 +94,7 @@
+ #define CBMEM_ID_MEM_CHIP_INFO	0x5048434D
+ #define CBMEM_ID_AMD_STB	0x5f425453
+ #define CBMEM_ID_AMD_MP2	0x5f32504d
++#define CBMEM_ID_AMD_CPPC	0x43505043
+ #define CBMEM_ID_AMD_SMU_LOG	0x474c4d53
+ #define CBMEM_ID_CSE_INFO	0x4553435F
+ #define CBMEM_ID_CSE_BP_INFO	0x42455343
+@@ -190,6 +191,7 @@
+ 	{ CBMEM_ID_MEM_CHIP_INFO,	"MEM CHIP INFO"},\
+ 	{ CBMEM_ID_AMD_STB,		"AMD STB"},\
+ 	{ CBMEM_ID_AMD_MP2,		"AMD MP2 BUFFER"},\
++	{ CBMEM_ID_AMD_CPPC,		"AMD CPPC"},\
+ 	{ CBMEM_ID_AMD_SMU_LOG,		"AMD SMU LOG"},\
+ 	{ CBMEM_ID_CSE_INFO,		"CSE SPECIFIC INFO"},\
+ 	{ CBMEM_ID_CSE_BP_INFO,		"CSE BP INFO"}, \
+diff --git a/src/soc/amd/vermeer/Kconfig b/src/soc/amd/vermeer/Kconfig
+index 46b76985b9..39d7ea2d93 100644
+--- a/src/soc/amd/vermeer/Kconfig
++++ b/src/soc/amd/vermeer/Kconfig
+@@ -2,6 +2,7 @@
+ 
+ config SOC_AMD_VERMEER
+ 	bool
++	select ACPI_PCCT
+ 	select ACPI_SOC_NVS
+ 	select ARCH_X86
+ 	select BOOT_DEVICE_SUPPORTS_WRITES if BOOT_DEVICE_SPI_FLASH
+@@ -20,6 +21,7 @@ config SOC_AMD_VERMEER
+ 	select SOC_AMD_COMMON_BLOCK_ACPIMMIO
+ 	select SOC_AMD_COMMON_BLOCK_ACPIMMIO_PM_IO_ACCESS
+ 	select SOC_AMD_COMMON_BLOCK_ACPI_CPU_POWER_STATE
++	select SOC_AMD_COMMON_BLOCK_ACPI_CUSTOM_CPPC
+ 	select SOC_AMD_COMMON_BLOCK_ACPI_GPIO
+ 	select SOC_AMD_COMMON_BLOCK_ACPI_IVRS
+ 	select SOC_AMD_COMMON_BLOCK_ACPI_MADT
+diff --git a/src/soc/amd/vermeer/Makefile.mk b/src/soc/amd/vermeer/Makefile.mk
+index 60c0a64b8c..d04392d9e5 100644
+--- a/src/soc/amd/vermeer/Makefile.mk
++++ b/src/soc/amd/vermeer/Makefile.mk
+@@ -18,6 +18,7 @@ ramstage-y	+= acpi.c
+ ramstage-y	+= ap_reset.S
+ ramstage-y	+= apob.c
+ ramstage-y	+= chip.c
++ramstage-y	+= cppc.c
+ ramstage-y	+= cpu.c
+ ramstage-y	+= dxio.c
+ ramstage-y	+= fch.c
+diff --git a/src/soc/amd/vermeer/cppc.c b/src/soc/amd/vermeer/cppc.c
+new file mode 100644
+index 0000000000..b1bd97b266
+--- /dev/null
++++ b/src/soc/amd/vermeer/cppc.c
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * These CPUs have no MSRs for CPPC. The OS exchanges its requests with the SMU through shared
++ * memory and a doorbell, a Platform Communications Channel (PCC).
++ */
++
++#include <acpi/acpi.h>
++#include <acpi/acpi_pcct.h>
++#include <acpi/acpigen.h>
++#include <amdblocks/cppc.h>
++#include <amdblocks/smu.h>
++#include <cbmem.h>
++#include <console/console.h>
++#include <cpu/amd/msr.h>
++#include <cpu/x86/cache.h>
++#include <soc/cpu.h>
++#include <soc/nbio.h>
++#include <soc/smu.h>
++#include <string.h>
++#include <types.h>
++
++#define PCC_SIZE		(64 * KiB)
++#define PCC_SIGNATURE		0x50434300	/* "PCC", subspace 0 */
++#define PCC_CPU_REGS_SIZE	0x100
++#define PCC_DOORBELL		(SMU_MMIO_BASE + 0x10540)
++
++static uint32_t *shared_memory;
++static uint32_t nominal_mhz, lowest_mhz;
++
++static enum cb_err get_frequency(enum smu_message_id id, uint32_t *mhz)
++{
++	struct smu_payload payload = { 0 };
++	const enum cb_err ret = send_smu_message(id, &payload);
++
++	*mhz = payload.msg[0];
++	return ret;
++}
++
++void vermeer_init_cppc(void)
++{
++	/* The SMU needs it aligned to its size. */
++	void *memory = cbmem_add(CBMEM_ID_AMD_CPPC, 2 * PCC_SIZE);
++
++	if (!memory)
++		return;
++	memory = (void *)ALIGN_UP((uintptr_t)memory, PCC_SIZE);
++	memset(memory, 0, PCC_SIZE);
++	*(uint32_t *)memory = PCC_SIGNATURE;
++	wbinvd();
++
++	struct smu_payload address = { .msg = { (uintptr_t)memory } };
++
++	if (get_frequency(SMC_MSG_GET_NOMINAL_FREQ, &nominal_mhz) ||
++	    get_frequency(SMC_MSG_GET_LOWEST_FREQ, &lowest_mhz) ||
++	    send_smu_message(SMC_MSG_SET_CPPC_ADDRESS, &address))
++		printk(BIOS_ERR, "The SMU doesn't offer CPPC\n");
++	else
++		shared_memory = memory;
++}
++
++uintptr_t acpi_soc_fill_pcct(struct acpi_pcct *pcct, uintptr_t current)
++{
++	struct acpi_pcct_generic *subspace = (void *)current;
++
++	if (!shared_memory)
++		return 0;
++
++	*subspace = (struct acpi_pcct_generic) {
++		.type = PCCT_TYPE_GENERIC,
++		.length = sizeof(*subspace),
++		.base_address = (uintptr_t)shared_memory,
++		.length_of_range = PCC_SIZE,
++		.doorbell_register = {
++			.space_id = ACPI_ADDRESS_SPACE_MEMORY,
++			.bit_width = 64,
++			.access_size = ACPI_ACCESS_SIZE_QWORD_ACCESS,
++			.addrl = PCC_DOORBELL,
++		},
++		.doorbell_preserve = 0xffffffff00000000ULL,
++		.doorbell_write = 1,
++		/* As in the vendor's table */
++		.nominal_latency = 4000,		/* us */
++		.max_periodic_access_rate = 60000,	/* per minute */
++	};
++
++	return current + sizeof(*subspace);
++}
++
++/* The SMU orders the CPUs by their APIC ID. */
++static size_t get_cpu_slot(unsigned int uid)
++{
++	uint32_t apic_ids[CONFIG_MAX_CPUS];
++	const size_t count = acpi_get_cpu_apic_ids(apic_ids, ARRAY_SIZE(apic_ids));
++	size_t slot = 0;
++
++	for (size_t i = 0; i < count; i++)
++		slot += apic_ids[i] < apic_ids[uid];
++	return slot;
++}
++
++#define PCC_REG(offset) CPPC_REG(((acpi_addr_t) { \
++		.space_id = ACPI_ADDRESS_SPACE_PCC, \
++		.bit_width = 32, \
++		.addrl = base + (offset), \
++	}))
++
++void generate_cppc_entries(unsigned int uid)
++{
++	const size_t base = get_cpu_slot(uid) * PCC_CPU_REGS_SIZE;
++
++	if (!shared_memory)
++		return;
++
++	acpigen_write_CPPC_package(&(struct cppc_config) {
++		.version = CPPC_VERSION_3,
++		.entries = {
++			[CPPC_HIGHEST_PERF] = PCC_REG(0x00),
++			[CPPC_NOMINAL_PERF] = PCC_REG(0x04),
++			[CPPC_LOWEST_NONL_PERF] = PCC_REG(0x08),
++			[CPPC_LOWEST_PERF] = PCC_REG(0x0c),
++			[CPPC_DESIRED_PERF] = PCC_REG(0x14),
++			[CPPC_MIN_PERF] = PCC_REG(0x18),
++			[CPPC_MAX_PERF] = PCC_REG(0x1c),
++			[CPPC_REF_PERF_COUNTER] =
++				CPPC_REG_MSR(MSR_MAX_PERFORMANCE_FREQUENCY_CLOCK_COUNT, 0, 64),
++			[CPPC_DELIVERED_PERF_COUNTER] =
++				CPPC_REG_MSR(MSR_ACTUAL_PERFORMANCE_FREQUENCY_CLOCK_COUNT, 0, 64),
++			[CPPC_PERF_LIMITED] = PCC_REG(0x40),
++			[CPPC_ENABLE] = PCC_REG(0x44),
++			[CPPC_AUTO_SELECT] = PCC_REG(0x48),
++			[CPPC_PERF_PREF] = PCC_REG(0x50),
++			[CPPC_LOWEST_FREQ] = CPPC_DWORD(lowest_mhz),
++			[CPPC_NOMINAL_FREQ] = CPPC_DWORD(nominal_mhz),
++		},
++	});
++
++	acpigen_write_method("_CPC", 0);
++	acpigen_emit_byte(RETURN_OP);
++	acpigen_emit_namestring(CPPC_PACKAGE_NAME);
++	acpigen_pop_len();
++}
+diff --git a/src/soc/amd/vermeer/include/soc/cpu.h b/src/soc/amd/vermeer/include/soc/cpu.h
+index e6ccedf552..9376e84e27 100644
+--- a/src/soc/amd/vermeer/include/soc/cpu.h
++++ b/src/soc/amd/vermeer/include/soc/cpu.h
+@@ -6,5 +6,6 @@
+ #define VERMEER_B0_CPUID	CPUID_FROM_FMS(0x19, 0x21, 0)
+ 
+ void vermeer_start_power_management(void);
++void vermeer_init_cppc(void);
+ 
+ #endif /* AMD_VERMEER_CPU_H */
+diff --git a/src/soc/amd/vermeer/include/soc/smu.h b/src/soc/amd/vermeer/include/soc/smu.h
+index 0182f7694c..7f160a7463 100644
+--- a/src/soc/amd/vermeer/include/soc/smu.h
++++ b/src/soc/amd/vermeer/include/soc/smu.h
+@@ -21,8 +21,11 @@ enum smu_message_id {
+ 	SMC_MSG_DC_BOOT_CALIBRATION = 0x0c,
+ 	SMC_MSG_GET_BRAND_STRING = 0x0d,
+ 	SMC_MSG_IMPORT_POWER_TABLE = 0x10,
++	SMC_MSG_SET_CPPC_ADDRESS = 0x16,
+ 	SMC_MSG_SET_NBIO_CLOCK = 0x34,
+ 	SMC_MSG_FLL_BOOT_CALIBRATION = 0x37,
++	SMC_MSG_GET_NOMINAL_FREQ = 0x39,
++	SMC_MSG_GET_LOWEST_FREQ = 0x3a,
+ };
+ 
+ /* Argument of SMC_MSG_ENABLE_FEATURES */
+diff --git a/src/soc/amd/vermeer/mp.c b/src/soc/amd/vermeer/mp.c
+index c43c5e24a8..d6f4af5af6 100644
+--- a/src/soc/amd/vermeer/mp.c
++++ b/src/soc/amd/vermeer/mp.c
+@@ -95,4 +95,5 @@ enum cb_err soc_amd_mp_start_aps(int ap_count)
+ void soc_amd_post_mp_init(void)
+ {
+ 	vermeer_start_power_management();
++	vermeer_init_cppc();
+ }
+-- 
+2.56.1
+

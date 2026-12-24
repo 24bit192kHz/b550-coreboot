@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arthur Heymans <arthur@aheymans.xyz>
+Date: Wed, 23 Sep 2026 03:29:43 +0200
+Subject: [PATCH] soc/amd/common/block/cpu: Add
+ SOC_AMD_COMMON_BLOCK_CUSTOM_AP_START
+
+Allow an SoC to take over the AP startup from the common AMD mp_ops.
+When the option is selected, the SoC provides soc_amd_mp_start_aps() for
+the new mp_ops.start_aps callback and soc_amd_post_mp_init() for work
+that needs to run after every CPU has completed its initialization.
+
+Vermeer needs this: its APs ignore INIT and SIPI until the SMU releases
+them.
+
+Signed-off-by: Arthur Heymans <arthur@aheymans.xyz>
+Change-Id: I05c67e2c68753145920a67e5cbbdf7e2a7168d6b
+[Rebased: the mp_ops without SMM free the microcode already]
+---
+ src/soc/amd/common/block/cpu/Kconfig             | 7 +++++++
+ src/soc/amd/common/block/cpu/smm/smm_relocate.c  | 4 ++++
+ src/soc/amd/common/block/include/amdblocks/cpu.h | 3 +++
+ 3 files changed, 14 insertions(+)
+
+diff --git a/src/soc/amd/common/block/cpu/Kconfig b/src/soc/amd/common/block/cpu/Kconfig
+index d54378f9ba..8a79cb7b13 100644
+--- a/src/soc/amd/common/block/cpu/Kconfig
++++ b/src/soc/amd/common/block/cpu/Kconfig
+@@ -49,6 +49,13 @@ config SOC_AMD_COMMON_ROMSTAGE_LEGACY_DMA_FIXUP
+ 
+ endif # SOC_AMD_COMMON_BLOCK_NONCAR
+ 
++config SOC_AMD_COMMON_BLOCK_CUSTOM_AP_START
++	bool
++	help
++	  Select this when the SoC starts its APs itself instead of using
++	  the INIT/SIPI sequence. The SoC then provides soc_amd_mp_start_aps()
++	  and soc_amd_post_mp_init(), which runs after all CPUs are initialized.
++
+ config SOC_AMD_COMMON_BLOCK_CPUFREQ_FAM15H_16H
+ 	bool
+ 	help
+diff --git a/src/soc/amd/common/block/cpu/smm/smm_relocate.c b/src/soc/amd/common/block/cpu/smm/smm_relocate.c
+index 4ca8911e2a..669a48d0a9 100644
+--- a/src/soc/amd/common/block/cpu/smm/smm_relocate.c
++++ b/src/soc/amd/common/block/cpu/smm/smm_relocate.c
+@@ -87,11 +87,15 @@ static void post_mp_init(void)
+ {
+ 	if (CONFIG(SOC_AMD_COMMON_BLOCK_UCODE))
+ 		amd_free_microcode();
++	if (CONFIG(SOC_AMD_COMMON_BLOCK_CUSTOM_AP_START))
++		soc_amd_post_mp_init();
+ 	global_smi_enable();
+ }
+ 
+ const struct mp_ops amd_mp_ops_with_smm = {
+ 	.pre_mp_init = pre_mp_init,
++	.start_aps = CONFIG(SOC_AMD_COMMON_BLOCK_CUSTOM_AP_START) ?
++		soc_amd_mp_start_aps : NULL,
+ 	.get_cpu_count = get_cpu_count,
+ 	.get_smm_info = get_smm_info,
+ 	.per_cpu_smm_trigger = smm_relocation_handler,
+diff --git a/src/soc/amd/common/block/include/amdblocks/cpu.h b/src/soc/amd/common/block/include/amdblocks/cpu.h
+index 2fca2b549a..58e34d4a0c 100644
+--- a/src/soc/amd/common/block/include/amdblocks/cpu.h
++++ b/src/soc/amd/common/block/include/amdblocks/cpu.h
+@@ -12,6 +12,9 @@ void early_cache_setup(void);
+ int get_cpu_count(void);
+ int get_cpu_count_from_cpuid(void);
+ int soc_get_cpu_count(void);
++/* Provided by the SoC when SOC_AMD_COMMON_BLOCK_CUSTOM_AP_START is selected. */
++enum cb_err soc_amd_mp_start_aps(int ap_count);
++void soc_amd_post_mp_init(void);
+ unsigned int get_threads_per_core(void);
+ 
+ int cpu_node_id(void);
+-- 
+2.56.1
+

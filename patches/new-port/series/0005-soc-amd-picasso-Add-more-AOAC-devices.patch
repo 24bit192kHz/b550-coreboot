@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 13:09:36 +0300
+Subject: [PATCH] soc/amd/picasso: Add more AOAC devices
+
+I2C controllers 0 and 1 and the SD controller have a power switch in the
+AOAC block too. Picasso does not use them, but Vermeer has the same FCH
+and does.
+---
+ src/soc/amd/picasso/include/soc/aoac_defs.h | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/soc/amd/picasso/include/soc/aoac_defs.h b/src/soc/amd/picasso/include/soc/aoac_defs.h
+index 3787db2240..d940f8e54a 100644
+--- a/src/soc/amd/picasso/include/soc/aoac_defs.h
++++ b/src/soc/amd/picasso/include/soc/aoac_defs.h
+@@ -5,6 +5,8 @@
+ 
+ /* FCH AOAC device offsets for AOAC_DEV_D3_CTL/AOAC_DEV_D3_STATE */
+ #define FCH_AOAC_DEV_CLK_GEN		0
++#define FCH_AOAC_DEV_I2C0		5
++#define FCH_AOAC_DEV_I2C1		6
+ #define FCH_AOAC_DEV_I2C2		7
+ #define FCH_AOAC_DEV_I2C3		8
+ #define FCH_AOAC_DEV_I2C4		9
+@@ -12,6 +14,7 @@
+ #define FCH_AOAC_DEV_UART1		12
+ #define FCH_AOAC_DEV_UART2		16
+ #define FCH_AOAC_DEV_AMBA		17
++#define FCH_AOAC_DEV_SD			25
+ #define FCH_AOAC_DEV_UART3		26
+ #define FCH_AOAC_DEV_ESPI		27
+ #define FCH_AOAC_DEV_EMMC		28
+-- 
+2.56.1
+

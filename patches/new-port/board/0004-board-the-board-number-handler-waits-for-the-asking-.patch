@@ -1,8 +1,7 @@
-From c947a956493c30deb6f9068754ff957069733635 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: 24bit192khz <noreply@localhost>
 Date: Thu, 24 Dec 2026 09:58:38 +0300
-Subject: [PATCH 4/4] board: the board number handler waits for the asking
- thread
+Subject: [PATCH] board: the board number handler waits for the asking thread
 
 ---
  .../b550_aorus_elite_v2/dual/smihandler.c     | 31 ++++++-------------
@@ -90,3 +89,6 @@ index ad484de43c..bbd98133ab 100644
  void fch_apmc_smi_handler(void);
  void fch_power_button_handler(void);
  void fch_slp_typ_handler(void);
+-- 
+2.56.1
+

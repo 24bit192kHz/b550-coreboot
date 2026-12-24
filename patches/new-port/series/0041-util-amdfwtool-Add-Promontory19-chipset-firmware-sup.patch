@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Micha=C5=82=20Kope=C4=87?= <michal.kopec@3mdeb.com>
+Date: Thu, 24 Dec 2026 12:58:00 +0300
+Subject: [PATCH] util/amdfwtool: Add Promontory19 chipset firmware support
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Add a --promontory19 command line option that ingests a Promontory19
+firmware blob, places it outside of the PSP and BIOS directories, and
+stores the image address in the promontory19_fw_ptr field in the
+embedded firmware structure. coreboot loads it from there into a B550
+chipset, which cannot store it.
+
+Change-Id: I7073ee503fc4b1590eae4962c14ba0f21c01a70a
+Signed-off-by: Michał Kopeć <michal.kopec@3mdeb.com>
+[Rebased, use the table of the files that only the EFS points to]
+---
+ src/vendorcode/amd/psp/psp_directory.h | 1 +
+ util/amdfwtool/amdfwtool.c             | 4 ++++
+ util/amdfwtool/opts.c                  | 7 +++++++
+ 3 files changed, 12 insertions(+)
+
+diff --git a/src/vendorcode/amd/psp/psp_directory.h b/src/vendorcode/amd/psp/psp_directory.h
+index af8eac1d34..671f02e675 100644
+--- a/src/vendorcode/amd/psp/psp_directory.h
++++ b/src/vendorcode/amd/psp/psp_directory.h
+@@ -167,6 +167,7 @@ enum amd_fw_type {
+ 	AMD_FW_PSP_USBDP = 0xa4,
+ 	AMD_FW_PSP_USBSS = 0xa5,
+ 	AMD_FW_PSP_USB4 = 0xa6,
++	AMD_FW_PSP_PROM19 = 0xa7,
+ 	AMD_FW_PSP_IMC = 0x200,	/* Large enough to be larger than the top BHD entry type. */
+ 	AMD_FW_PSP_GEC,
+ 	AMD_FW_PSP_XHCI,
+diff --git a/util/amdfwtool/amdfwtool.c b/util/amdfwtool/amdfwtool.c
+index cae8da3dd9..16f4763786 100644
+--- a/util/amdfwtool/amdfwtool.c
++++ b/util/amdfwtool/amdfwtool.c
+@@ -144,6 +144,7 @@ amd_fw_entry *amd_psp_fw_table = NULL;
+ 
+ amd_fw_entry amd_fw_table[] = {
+ 	{ .type = AMD_FW_PSP_XHCI },
++	{ .type = AMD_FW_PSP_PROM19 },
+ 	{ .type = AMD_FW_PSP_IMC },
+ 	{ .type = AMD_FW_PSP_GEC },
+ 	{ .type = AMD_FW_PSP_INVALID },
+@@ -667,6 +668,9 @@ static void integrate_firmwares(context *ctx,
+ 			case AMD_FW_PSP_XHCI:
+ 				romsig->xhci_entry = RUN_CURRENT(*ctx);
+ 				break;
++			case AMD_FW_PSP_PROM19:
++				romsig->promontory19_fw_ptr = RUN_CURRENT(*ctx);
++				break;
+ 			default:
+ 				/* Error */
+ 				break;
+diff --git a/util/amdfwtool/opts.c b/util/amdfwtool/opts.c
+index 088b0648b3..da29f3e018 100644
+--- a/util/amdfwtool/opts.c
++++ b/util/amdfwtool/opts.c
+@@ -21,6 +21,7 @@ enum {
+ 	AMDFW_OPT_XHCI = 128,
+ 	AMDFW_OPT_IMC,
+ 	AMDFW_OPT_GEC,
++	AMDFW_OPT_PROMONTORY19,
+ 	AMDFW_OPT_RECOVERY_AB,
+ 	AMDFW_OPT_RECOVERY_AB_SINGLE_COPY,
+ 	AMDFW_OPT_NVRAM,
+@@ -89,6 +90,7 @@ static struct option long_options[] = {
+ 	{"xhci",             required_argument, 0, AMDFW_OPT_XHCI },
+ 	{"imc",              required_argument, 0, AMDFW_OPT_IMC },
+ 	{"gec",              required_argument, 0, AMDFW_OPT_GEC },
++	{"promontory19",     required_argument, 0, AMDFW_OPT_PROMONTORY19 },
+ 	/* PSP Directory Table items */
+ 	{"recovery-ab",            no_argument, 0, AMDFW_OPT_RECOVERY_AB },
+ 	{"recovery-ab-single-copy", no_argument, 0, AMDFW_OPT_RECOVERY_AB_SINGLE_COPY },
+@@ -162,6 +164,7 @@ static void usage(void)
+ 	printf("--xhci <FILE>                   Add XHCI blob\n");
+ 	printf("--imc <FILE>                    Add IMC blob\n");
+ 	printf("--gec <FILE>                    Add GEC blob\n");
++	printf("--promontory19 <FILE>           Add B550/X570 chipset blob\n");
+ 
+ 	printf("\nPSP options:\n");
+ 	printf("--nvram <FILE>                  Add nvram binary\n");
+@@ -420,6 +423,10 @@ int amdfwtool_getopt(int argc, char *argv[], amd_cb_config *cb_config)
+ 			register_fw_filename(AMD_FW_PSP_GEC, sub, optarg);
+ 			sub = instance = 0;
+ 			break;
++		case AMDFW_OPT_PROMONTORY19:
++			register_fw_filename(AMD_FW_PSP_PROM19, sub, optarg);
++			sub = instance = 0;
++			break;
+ 		case AMDFW_OPT_RECOVERY_AB:
+ 			cb_config->recovery_ab = true;
+ 			break;
+-- 
+2.56.1
+

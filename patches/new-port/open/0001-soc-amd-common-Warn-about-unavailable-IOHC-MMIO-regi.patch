@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: alex <todadzealexi19@proton.me>
+Date: Thu, 17 Dec 2026 15:09:09 +0100
+Subject: [PATCH] soc/amd/common: Warn about unavailable IOHC MMIO registers
+
+During Vermeer bring-up, using the Cezanne IOHC base of 0x13b10000
+instead of 0x13e10000 caused SMN reads to return all ones. Both the
+enable and lock bits then appear set. This can reserve a bogus MMIO
+range and cause the PSP driver to cache an invalid mailbox address.
+
+Warn with the SMN address and skip all-ones reads in both paths.
+Keep disabled registers silent. Extend the Turin tests to cover
+unavailable BARs and a successful PSP lookup after a failed lookup.
+
+TEST=Run all 102 AMD SoC tests, including the Turin resource test
+and the PSP tests in ramstage and SMM. Compile the affected objects
+for STARLABS_STARBOOK_CEZANNE.
+
+Change-Id: Ifdb7668549b063069af2d1235e5fdd05c449ac76
+Link: https://gitlab.com/Scada04/coreboot-msi-ms7b86/-/commit/babcfb06d432bfe22bd7cdc6d9263be6f255149b
+Signed-off-by: alex <todadzealexi19@proton.me>
+Co-authored-by: Fabian Druschke <fdruschke@outlook.com>
+Signed-off-by: Fabian Druschke <fdruschke@outlook.com>
+---
+ .../common/block/include/amdblocks/root_complex.h | 12 ++++++++++++
+ src/soc/amd/common/block/psp/psp_gen2_mmio.c      | 11 +++++------
+ .../common/block/root_complex/non_pci_resources.c |  8 ++++----
+ tests/soc/amd/turin_poc/io-test.c                 | 15 +++++++++++++--
+ 4 files changed, 34 insertions(+), 12 deletions(-)
+
+diff --git a/src/soc/amd/common/block/include/amdblocks/root_complex.h b/src/soc/amd/common/block/include/amdblocks/root_complex.h
+index 9323442744..7b3f0accb7 100644
+--- a/src/soc/amd/common/block/include/amdblocks/root_complex.h
++++ b/src/soc/amd/common/block/include/amdblocks/root_complex.h
+@@ -3,6 +3,7 @@
+ #ifndef AMD_BLOCK_ROOT_COMPLEX_H
+ #define AMD_BLOCK_ROOT_COMPLEX_H
+ 
++#include <console/console.h>
+ #include <device/device.h>
+ #include <device/pci_type.h>
+ #include <types.h>
+@@ -37,6 +38,17 @@ struct non_pci_mmio_reg {
+ 	unsigned long res_idx; /* Use NON_PCI_RES_IDX_AUTO or a specific resource index */
+ };
+ 
++/* An unavailable IOHC register can read as all ones, including the enable bit. */
++static inline bool iohc_mmio_enabled(uint32_t addr, uint64_t value)
++{
++	if (value == UINT64_MAX) {
++		printk(BIOS_WARNING, "IOHC MMIO register at SMN %#x is unavailable.\n", addr);
++		return false;
++	}
++
++	return value & IOHC_MMIO_EN;
++}
++
+ void read_non_pci_resources(struct device *domain, unsigned long *idx);
+ 
+ void read_soc_memmap_resources(struct device *domain, unsigned long *idx);
+diff --git a/src/soc/amd/common/block/psp/psp_gen2_mmio.c b/src/soc/amd/common/block/psp/psp_gen2_mmio.c
+index 1c250293b6..ebd3c89c96 100644
+--- a/src/soc/amd/common/block/psp/psp_gen2_mmio.c
++++ b/src/soc/amd/common/block/psp/psp_gen2_mmio.c
+@@ -48,10 +48,11 @@ static uintptr_t get_psp_mmio_base(void)
+ 		/* Both ramstage and SMM use the PSP mailbox on the primary socket. */
+ 		if (!iohc[i].misc_smn_base || iohc[i].socket != 0)
+ 			continue;
+-		uint64_t reg64 = smn_read64_at(iohc[i].smn_dev,
+-					     iohc[i].misc_smn_base | IOHC_MISC_PSP_MMIO_REG);
+ 
+-		if (!(reg64 & IOHC_MMIO_EN))
++		const uint32_t addr = iohc[i].misc_smn_base | IOHC_MISC_PSP_MMIO_REG;
++		uint64_t reg64 = smn_read64_at(iohc[i].smn_dev, addr);
++
++		if (!iohc_mmio_enabled(addr, reg64))
+ 			continue;
+ 
+ 		const uint64_t base = reg64 & psp_mmio_mask;
+@@ -69,9 +70,7 @@ static uintptr_t get_psp_mmio_base(void)
+ 			reg64 |= PSP_MMIO_LOCK;
+ 			/* Since the lock bit lives in the lower one of the two 32 bit SMN
+ 			   registers, we only need to write that one to lock it */
+-			smn_write32_at(iohc[i].smn_dev,
+-				       iohc[i].misc_smn_base | IOHC_MISC_PSP_MMIO_REG,
+-				       reg64 & 0xffffffff);
++			smn_write32_at(iohc[i].smn_dev, addr, reg64 & 0xffffffff);
+ 		}
+ 
+ 		psp_mmio_base = base;
+diff --git a/src/soc/amd/common/block/root_complex/non_pci_resources.c b/src/soc/amd/common/block/root_complex/non_pci_resources.c
+index a5b47c263e..0a27e3b84a 100644
+--- a/src/soc/amd/common/block/root_complex/non_pci_resources.c
++++ b/src/soc/amd/common/block/root_complex/non_pci_resources.c
+@@ -21,10 +21,10 @@ void read_non_pci_resources(struct device *domain, unsigned long *idx)
+ 	regs = get_iohc_non_pci_mmio_regs(&reg_count);
+ 
+ 	for (size_t i = 0; i < reg_count; i++) {
+-		const uint64_t reg64 = smn_read64_at(iohc->smn_dev,
+-						    iohc->misc_smn_base + regs[i].iohc_misc_offset);
+-		/* only report enabled non-PCI MMIO regions */
+-		if (!(reg64 & IOHC_MMIO_EN))
++		const uint32_t addr = iohc->misc_smn_base + regs[i].iohc_misc_offset;
++		const uint64_t reg64 = smn_read64_at(iohc->smn_dev, addr);
++
++		if (!iohc_mmio_enabled(addr, reg64))
+ 			continue;
+ 
+ 		const unsigned long res_idx = regs[i].res_idx == NON_PCI_RES_IDX_AUTO ?
+diff --git a/tests/soc/amd/turin_poc/io-test.c b/tests/soc/amd/turin_poc/io-test.c
+index b78d1dcc15..c92781e3c6 100644
+--- a/tests/soc/amd/turin_poc/io-test.c
++++ b/tests/soc/amd/turin_poc/io-test.c
+@@ -153,13 +153,15 @@ static void check_domain_resources(unsigned int domain_id)
+ 	assert_non_null(iohc);
+ 	size_t count;
+ 	const struct non_pci_mmio_reg *regs = get_iohc_non_pci_mmio_regs(&count);
++	/* Unused BARs are disabled on domain 0 and unavailable on the others. */
++	const uint64_t inactive = domain_id ? UINT64_MAX : 0;
+ 	unsigned long idx = 7;
+ 	for (size_t i = 0; i < count; i++) {
+-		/* Two enabled BARs, including one above 4 GiB; disabled BARs must vanish. */
++		/* Two enabled BARs, including one above 4 GiB. */
+ 		const uint64_t base = regs[i].iohc_misc_offset == 0x2d8 ? 0x180000000ull :
+ 			(regs[i].res_idx == IOMMU_IOAPIC_IDX ? 0xfec10000ull : 0);
+ 		expect_smn_read64(iohc->smn_dev, iohc->misc_smn_base + regs[i].iohc_misc_offset,
+-				  base ? base | IOHC_MMIO_EN : 0);
++				  base ? base | IOHC_MMIO_EN : inactive);
+ 		if (!base)
+ 			continue;
+ 		expect_uint_value(resource_range_idx, dev, cast_ptr_to_uintmax_type(&domain));
+@@ -232,6 +234,15 @@ static void test_psp_stays_on_master_socket(void **state)
+ 	size_t count;
+ 	const struct domain_iohc_info *iohc = get_iohc_info(&count);
+ 	const uint64_t base = 0xfe900000;
++
++	/* No decoded alias yet. An all-ones read must not populate the cache. */
++	for (size_t i = 0; i < count; i++) {
++		if (iohc[i].misc_smn_base && iohc[i].socket == 0)
++			expect_smn_read64(iohc[i].smn_dev, iohc[i].misc_smn_base + 0x2e0,
++					  UINT64_MAX);
++	}
++	assert_int_equal(psp_get_base(), 0);
++
+ 	for (size_t i = 0; i < count; i++) {
+ 		if (!iohc[i].misc_smn_base || iohc[i].socket != 0)
+ 			continue;
+-- 
+2.56.1
+

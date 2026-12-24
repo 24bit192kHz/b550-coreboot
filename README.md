@@ -15,14 +15,17 @@ So a bad build costs a reset, not a chip.
 | Drives, network, USB, sound, RAM 3200, boost, fans, sensors | work | the same |
 | PCIe speeds, 16 GB BAR of the graphics card | full | the same |
 | Restart | works | works |
-| Power off, cold start | work | worked with the first port, not tried yet with the new one |
+| Cold start | works | works |
+| Power off | works | worked with the first port, not tried yet with the new one |
 
-**Done:** a new, small port in the style of coreboot's own AMD boards ([patches/new-port](patches/new-port), 4100 lines plus tests, no replayed vendor tables).
+**Done:** a new, small port in the style of coreboot's own AMD boards ([patches/new-port](patches/new-port), no replayed vendor tables), split into 45 patches of at most 300 lines, each [explained in plain words](docs/patches.md).
 It passes all 52 checks of `tools/score.py` against the stock BIOS. It replaces the first port (25,200 lines), which `build.sh` still builds.
 
-**Next:** AMD firmware taken from Gigabyte's official file ([docs/blobs.md](docs/blobs.md)), the port split into patches of at most 300 lines for coreboot, 10 passes in a row.
+The AMD firmware can be taken from Gigabyte's official file at build time ([docs/blobs.md](docs/blobs.md)). That image is only compared offline, it has never been started.
 
-**Later:** settings from Linux, own kernel, tuning.
+**Next:** review of the patches by the owner, own kernel, 10 passes in a row.
+
+**Later:** settings from Linux, tuning.
 
 **Not possible or not worth it:** S3 sleep, much less than 1.8 s to the kernel, a firmware picture without the graphics card's own driver.
 
