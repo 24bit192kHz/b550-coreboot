@@ -18,7 +18,7 @@ So a bad build costs a reset, not a chip.
 | Cold start | works | works |
 | Power off | works | worked with the first port, not tried yet with the new one |
 
-**Done:** a new, small port in the style of coreboot's own AMD boards ([patches/new-port](patches/new-port), no replayed vendor tables), split into 45 patches of at most 300 lines, each [explained in plain words](docs/patches.md).
+**Done:** a new, small port in the style of coreboot's own AMD boards ([patches/new-port](patches/new-port), no replayed vendor tables), split into 46 patches of at most 300 lines, each [explained in plain words](docs/patches.md).
 It passes all 52 checks of `tools/score.py` against the stock BIOS. It replaces the first port (25,200 lines), which `build.sh` still builds.
 
 The AMD firmware can be taken from Gigabyte's official file at build time ([docs/blobs.md](docs/blobs.md)). That image is only compared offline, it has never been started.

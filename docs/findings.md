@@ -56,6 +56,13 @@ A SATA SSD (Kingston SA400) drops from 415 to 126 MB/s now and then, and a KVM s
 costs 30 s at the start. Both happen under the stock BIOS too. Count such events in the journal of the stock starts before
 looking for a bug.
 
+## A PCIe error that shows up only after five minutes
+
+Linux reads the machine check banks every five minutes. With the reset values it then reports one corrected error of the NBIO
+(`MC22_STATUS 0x982040000001010b`, PCIE_Sideband), 333 seconds after every start. The vendor BIOS masks it: `MCA_CTL_MASK` of
+bank 22 is 6. A test that looks at the kernel log after a minute does not see it, so `tools/score.py` also reads the status
+registers. Of 182 documented CPU registers, the machine check banks were the only ones that still differed from the vendor BIOS.
+
 ## Sources of the values
 
 `baseline/smn-live.txt`, `gpio.txt`, `fch-live.txt` are from the running stock system. `docs/chip-map.txt` accounts for

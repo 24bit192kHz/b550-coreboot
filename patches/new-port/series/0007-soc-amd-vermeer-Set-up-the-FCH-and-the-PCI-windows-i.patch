@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: 24bit192khz <noreply@localhost>
-Date: Thu, 24 Dec 2026 13:09:36 +0300
+Date: Thu, 24 Dec 2026 14:56:26 +0300
 Subject: [PATCH] soc/amd/vermeer: Set up the FCH and the PCI windows in
  ramstage
 
@@ -22,10 +22,10 @@ never did.
 ---
  src/soc/amd/vermeer/Makefile.mk       |  2 ++
  src/soc/amd/vermeer/chip.c            | 29 ++++++++++-------
- src/soc/amd/vermeer/cpu.c             | 45 ++++++++++++++++++++++++++
+ src/soc/amd/vermeer/cpu.c             | 44 +++++++++++++++++++++++++
  src/soc/amd/vermeer/fch.c             | 46 +++++++++++++++++++++++++++
  src/soc/amd/vermeer/include/soc/cpu.h |  8 +++++
- 5 files changed, 118 insertions(+), 12 deletions(-)
+ 5 files changed, 117 insertions(+), 12 deletions(-)
  create mode 100644 src/soc/amd/vermeer/cpu.c
  create mode 100644 src/soc/amd/vermeer/fch.c
  create mode 100644 src/soc/amd/vermeer/include/soc/cpu.h
@@ -96,15 +96,14 @@ index 5f39086f0a..8addc3e000 100644
  };
 diff --git a/src/soc/amd/vermeer/cpu.c b/src/soc/amd/vermeer/cpu.c
 new file mode 100644
-index 0000000000..1a45fde327
+index 0000000000..48e37d268c
 --- /dev/null
 +++ b/src/soc/amd/vermeer/cpu.c
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,44 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <amdblocks/amd_pci_mmconf.h>
 +#include <amdblocks/cpu.h>
-+#include <amdblocks/msr_zen.h>
 +#include <cpu/amd/msr.h>
 +#include <cpu/cpu.h>
 +#include <cpu/x86/cache.h>
@@ -211,6 +210,3 @@ index 0000000000..5080d001d2
 +#define VERMEER_B0_CPUID	CPUID_FROM_FMS(0x19, 0x21, 0)
 +
 +#endif /* AMD_VERMEER_CPU_H */
--- 
-2.56.1
-

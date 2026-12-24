@@ -73,6 +73,3 @@ index 2fca2b549a..58e34d4a0c 100644
  unsigned int get_threads_per_core(void);
  
  int cpu_node_id(void);
--- 
-2.56.1
-

@@ -8,7 +8,7 @@
 Restart and power off cannot be measured from inside: add them with --note restart=ok --note poweroff=ok to "compare".
 Not judged: TPM, S3, Secure Boot, RGB.
 """
-import sys, os, re, json, glob, subprocess, time, socket, hashlib, threading, tempfile
+import sys, os, re, json, glob, struct, subprocess, time, socket, hashlib, threading, tempfile
 def rd(p, d=''):
     try: return open(p).read().strip()
     except OSError: return d
@@ -61,6 +61,16 @@ def ghz(cmd):
         p = l.split(',')
         if len(p) > 3 and re.fullmatch(r'[\d.]+', p[0]): v[p[2].split(':')[0]] = float(p[0])
     c, t = v.get('cycles'), v.get('task-clock'); return round(c / t / (1e6 if t < 1e7 else 1), 2) if c and t else None
+def hardware_errors():
+    """Errors waiting in the CPU's machine check banks. Linux reads them only every five minutes, later than the score."""
+    sh('modprobe msr'); out = set(); e = lambda f, a: struct.unpack('<Q', os.pread(f, 8, a))[0]
+    for p in glob.glob('/dev/cpu/*/msr'):
+        f = os.open(p, os.O_RDONLY)
+        for b in range(e(f, 0x179) & 0xff):
+            v = e(f, 0xc0002001 + 16 * b)
+            if v >> 63: out.add(f'bank {b} status {v:016x}')
+        os.close(f)
+    return sorted(out)
 def link(d): return f"{rd(d + '/current_link_speed').split(' ')[0]} GT/s x{rd(d + '/current_link_width')}"
 # not compared: the ACPI thermal zones of the stock BIOS always say 16.8 C, whatever the temperature is
 NOT_COMPARED = {'acpitz': 'a constant 16.8 C in the stock BIOS, not a measurement'}
@@ -88,10 +98,10 @@ def run(out, net):
     D = r['drives'] = {}
     def disk(n, b):
         p = os.path.realpath(b); ser = rd(b + '/device/serial') or sh(f'udevadm info -q property -n /dev/{n} | sed -n s/^ID_SERIAL_SHORT=//p').strip()
-        # NVMe: the best of eight places, twice. One place alone says more about the drive than about the BIOS: its first gigabyte read 2200 to 3300 MB/s
+        # NVMe: the best of eight places, five rounds with pauses (the system starts its services from one of them). One place alone says more about the drive than about the BIOS: its first gigabyte read 2200 to 3300 MB/s
         # under the stock BIOS alone (2026-12-24), and the system runs from one of the drives and may be reading at the same moment.
-        size = int(rd(b + '/size')) // 2048; at = [size * i // 8 for i in range(8)] * 2 if n.startswith('nvme') else [0]
-        m = [x for k in at if (x := re.search(r', ([\d.]+) (G|M|k)B/s', sh(f'dd if=/dev/{n} of=/dev/null bs=1M count={256 if len(at) > 1 else 1024} skip={k} iflag=direct 2>&1', 60)))]
+        size = int(rd(b + '/size')) // 2048; at = [size * i // 8 for i in range(8)] * 5 if n.startswith('nvme') else [0]
+        m = [x for j, k in enumerate(at) if (time.sleep(3) if j and j % 8 == 0 else None) is None and (x := re.search(r', ([\d.]+) (G|M|k)B/s', sh(f'dd if=/dev/{n} of=/dev/null bs=1M count={256 if len(at) > 1 else 1024} skip={k} iflag=direct 2>&1', 60)))]
         speed = max((float(x[1]) * {'G': 1000, 'M': 1, 'k': .001}[x[2]] for x in m), default=0)
         D[hashlib.sha256(ser.encode()).hexdigest()[:12]] = {'name': n, 'model': rd(b + '/device/model'), 'sectors': int(rd(b + '/size')), 'path': '/'.join(x for x in p.split('/') if re.fullmatch(r'0000:.*|ata\d+|\d-[\d.]+', x)),
             'read_MB_s': round(speed)}
@@ -143,6 +153,7 @@ def run(out, net):
     # kernel errors: numbers, addresses and times taken out
     norm = lambda s: re.sub(r'\b(0x)?[0-9a-f]*\d[0-9a-f]*\b', '#', re.sub(r'^\[[^\]]*\] ', '', s))
     r['errors'] = sorted({norm(l) for l in sh('journalctl -k -b -p err -o cat --no-pager').splitlines() if l.strip() and '/vendor/' not in l and 'cgroup' not in l}); r['warnings'] = sorted({norm(l) for l in sh('journalctl -k -b -p warning..warning -o cat --no-pager').splitlines() if l.strip()})
+    r['hardware_errors'] = hardware_errors()
     r['failed_units'] = sorted(l.split()[0] for l in sh('systemctl --failed --plain --no-legend').splitlines() if l.strip()); r['mem_sleep'] = rd('/sys/power/mem_sleep')
     json.dump(r, open(out, 'w'), indent=1); print('saved', out)
 def compare(b, n, fast, notes):
@@ -168,6 +179,7 @@ def compare(b, n, fast, notes):
         if s in NOT_COMPARED: print(f'      sensor {s}: not compared, {NOT_COMPARED[s]}'); continue
         f = {k: x for k, x in v.items() if k.startswith('fan') and x > 0}; m = n['sensors'].get(s); ok = m is not None and all(.5 * x < m.get(k, 0) < 2 * x for k, x in f.items()); t(f'sensor {s}' + (' and fans' if f else ''), ok, 'missing' if m is None else {k: m.get(k) for k in f} or 'there', f or 'there')
     new = [e for e in n['errors'] if e not in b['errors']]; t('new kernel errors', not new, new or 'none', 'none')
+    if 'hardware_errors' in n: t('hardware errors in the CPU', not n['hardware_errors'], n['hardware_errors'] or 'none', 'none')
     fu = [u for u in n['failed_units'] if u not in b['failed_units']]; t('failed services', not fu, fu or 'none', 'none')
     if 'boot' in n:                 # runs made before 2026-12-24 do not have these
         s = n['system']; t('started by GRUB, root on btrfs, no Limine, no snapshots', s == {'loader': 'GRUB', 'root': 'btrfs', 'limine': [], 'snapshots': False}, s)

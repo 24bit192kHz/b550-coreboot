@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: 24bit192khz <noreply@localhost>
-Date: Thu, 24 Dec 2026 13:09:36 +0300
+Date: Thu, 24 Dec 2026 14:56:26 +0300
 Subject: [PATCH] soc/amd/vermeer: Add SMM support
 
 The common SMI handler asks the SMU to enter S5. The SMU of Vermeer does
@@ -147,6 +147,3 @@ index 0000000000..0c94cdd276
 +{
 +	outw(inw(ACPI_PM1_CNT_BLK) | SLP_EN, ACPI_PM1_CNT_BLK);
 +}
--- 
-2.56.1
-

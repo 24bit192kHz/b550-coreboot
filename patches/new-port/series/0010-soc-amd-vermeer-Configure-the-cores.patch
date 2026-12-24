@@ -1,18 +1,17 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: 24bit192khz <noreply@localhost>
-Date: Thu, 24 Dec 2026 13:09:36 +0300
+Date: Thu, 24 Dec 2026 14:56:26 +0300
 Subject: [PATCH] soc/amd/vermeer: Configure the cores
 
 The vendor firmware changes several registers of each core that AMD's
 public manuals do not describe. They select prefetcher and cache
-policies, core C6 for the ACPI C-states, which machine checks are masked
-and what CPUID reports. They also turn on the watchdog of the core: one
-that waits 2.7 s for an answer raises a fatal machine check. Apply the
-same changes.
+policies, core C6 for the ACPI C-states and what CPUID reports. They
+also turn on the watchdog of the core: one that waits 2.7 s for an
+answer raises a fatal machine check. Apply the same changes.
 
-The names of the bits come from the illumos kernel and AMD's openSIL.
-The vendor firmware also sets HWCR bit 31 and LS_CFG3 bit 56. Leave them
-clear like illumos does on this core.
+The names of the bits come from the illumos kernel. The vendor firmware
+also sets HWCR bit 31 and LS_CFG3 bit 56. Leave them clear like illumos
+does on this core.
 
 Also use the common drivers for machine checks and for hiding the TSX
 instructions in CPUID.
@@ -22,9 +21,9 @@ the vendor firmware on all 32 threads, except for the two bits.
 ---
  src/soc/amd/vermeer/Kconfig     |   2 +
  src/soc/amd/vermeer/Makefile.mk |   1 +
- src/soc/amd/vermeer/core_msr.h  | 117 ++++++++++++++++++++++++++++++++
- src/soc/amd/vermeer/cpu.c       |  63 +++++++++++++++++
- 4 files changed, 183 insertions(+)
+ src/soc/amd/vermeer/core_msr.h  | 106 ++++++++++++++++++++++++++++++++
+ src/soc/amd/vermeer/cpu.c       |  57 +++++++++++++++++
+ 4 files changed, 166 insertions(+)
  create mode 100644 src/soc/amd/vermeer/core_msr.h
 
 diff --git a/src/soc/amd/vermeer/Kconfig b/src/soc/amd/vermeer/Kconfig
@@ -61,10 +60,10 @@ index 028840c920..bb0057e018 100644
  ramstage-y	+= pci_windows.c
 diff --git a/src/soc/amd/vermeer/core_msr.h b/src/soc/amd/vermeer/core_msr.h
 new file mode 100644
-index 0000000000..161657f1d8
+index 0000000000..c5f47a9ee3
 --- /dev/null
 +++ b/src/soc/amd/vermeer/core_msr.h
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,106 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef AMD_VERMEER_CORE_MSR_H
@@ -94,17 +93,6 @@ index 0000000000..161657f1d8
 +#define  CCR0_CC6EN			FIELD(1, 6)
 +#define  CCR1_CC6EN			FIELD(1, 14)
 +#define  CCR2_CC6EN			FIELD(1, 22)
-+
-+/* MCA_CTL_MASK_MSR(0), load-store unit */
-+#define  LS_DC_DATA_RMW			FIELD(1, 2)
-+#define  LS_LDQ				FIELD(1, 12)
-+#define  LS_L2_SOC15_LOAD		FIELD(1, 19)
-+#define  LS_L2_SOC15_SCB		FIELD(1, 20)
-+#define  LS_L2_SOC15_WCB		FIELD(1, 21)
-+/* MCA_CTL_MASK_MSR(2), L2 cache */
-+#define  L2_HWA				FIELD(1, 3)
-+/* MCA_CTL_MASK_MSR(6), floating point unit */
-+#define  FP_HWA				FIELD(1, 6)
 +
 +#define MCODE_CTL_MSR			0xc0011000
 +#define  REP_STRING_ST_DIS		FIELD(1, 15)
@@ -183,10 +171,10 @@ index 0000000000..161657f1d8
 +
 +#endif /* AMD_VERMEER_CORE_MSR_H */
 diff --git a/src/soc/amd/vermeer/cpu.c b/src/soc/amd/vermeer/cpu.c
-index 1a45fde327..5bcab7b2d8 100644
+index 48e37d268c..7faa145852 100644
 --- a/src/soc/amd/vermeer/cpu.c
 +++ b/src/soc/amd/vermeer/cpu.c
-@@ -10,9 +10,67 @@
+@@ -9,9 +9,61 @@
  #include <device/device.h>
  #include <soc/cpu.h>
  #include <types.h>
@@ -214,12 +202,6 @@ index 1a45fde327..5bcab7b2d8 100644
 +	{ FEATURE_EXT2_EAX_MSR, UNKNOWN(4), 0 },
 +	/* Let long string instructions bypass the cache. */
 +	{ MCODE_CTL_MSR, REP_STRING_ST_DIS, 0 },
-+
-+	/* A set bit masks an error. */
-+	{ MCA_CTL_MASK_MSR(0), LS_DC_DATA_RMW | LS_LDQ,
-+	  LS_L2_SOC15_LOAD | LS_L2_SOC15_SCB | LS_L2_SOC15_WCB },
-+	{ MCA_CTL_MASK_MSR(2), 0, L2_HWA },
-+	{ MCA_CTL_MASK_MSR(6), 0, FP_HWA },
 +
 +	{ LS_CFG_MSR, TEMP_LOCK_CONT_THRESH(7), TEMP_LOCK_CONT_THRESH(1) |
 +	  ALLOW_NULL_SEL_BASE_LIMIT_UPD | SBEX_MISALIGNED_TLBMISS_MA1_FRC_MA2 },
@@ -254,7 +236,7 @@ index 1a45fde327..5bcab7b2d8 100644
  /*
   * After a reset, CR0.CD turns the cache off for one thread only. An OS that changes the MTRRs
   * of one thread at a time then leaves the other thread of the core running from the shared
-@@ -28,6 +86,11 @@ static void vermeer_cpu_init(struct device *cpu)
+@@ -27,6 +79,11 @@ static void vermeer_cpu_init(struct device *cpu)
  	/* Every thread needs this, and the bootblock only did it for the first one. */
  	enable_pci_mmconf();
  	amd_cpu_init(cpu);
@@ -266,6 +248,3 @@ index 1a45fde327..5bcab7b2d8 100644
  }
  
  static struct device_operations cpu_dev_ops = {
--- 
-2.56.1
-

@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 14:56:26 +0300
+Subject: [PATCH] soc/amd/vermeer: Set up the machine check banks
+
+With the reset values, Linux reports a corrected PCIe error about five
+minutes after every start:
+
+  [Hardware Error]: CPU:0 (19:21:2) MC22_STATUS[...]: 0x982040000001010b
+  [Hardware Error]: Northbridge IO Unit Ext. Error Code: 1
+
+The vendor firmware masks this error in the bank of the NBIO, and a few
+others in the banks of the cores, the L3 cache and the coherent slaves.
+Write the same masks. They replace the reset values, which mask two
+other errors of the load-store unit.
+
+In each bank that supports it, the vendor firmware also has deferred
+errors logged in the status register and transparent errors not logged
+at all. Do the same.
+
+AMD's manuals 56214 (Family 19h Model 21h) and 55898 (Family 19h Model
+01h) describe the masks. Their table "Mapping of Blocks to MCA_IPID"
+lists the units.
+
+TEST=On a Ryzen 9 5950X, the masks and the logging bits of all banks
+have the same values as under the vendor firmware, and Linux does not
+report the error any more.
+---
+ src/soc/amd/vermeer/Makefile.mk       |  1 +
+ src/soc/amd/vermeer/cpu.c             |  1 +
+ src/soc/amd/vermeer/include/soc/cpu.h |  2 +
+ src/soc/amd/vermeer/mca.c             | 56 +++++++++++++++++++++++++++
+ 4 files changed, 60 insertions(+)
+ create mode 100644 src/soc/amd/vermeer/mca.c
+
+diff --git a/src/soc/amd/vermeer/Makefile.mk b/src/soc/amd/vermeer/Makefile.mk
+index bb0057e018..ec67a24da9 100644
+--- a/src/soc/amd/vermeer/Makefile.mk
++++ b/src/soc/amd/vermeer/Makefile.mk
+@@ -19,6 +19,7 @@ ramstage-y	+= apob.c
+ ramstage-y	+= chip.c
+ ramstage-y	+= cpu.c
+ ramstage-y	+= fch.c
++ramstage-y	+= mca.c
+ ramstage-y	+= ../cezanne/mca.c
+ ramstage-y	+= memmap.c
+ ramstage-y	+= mp.c
+diff --git a/src/soc/amd/vermeer/cpu.c b/src/soc/amd/vermeer/cpu.c
+index 7faa145852..9abfeccdbf 100644
+--- a/src/soc/amd/vermeer/cpu.c
++++ b/src/soc/amd/vermeer/cpu.c
+@@ -79,6 +79,7 @@ static void vermeer_cpu_init(struct device *cpu)
+ 	/* Every thread needs this, and the bootblock only did it for the first one. */
+ 	enable_pci_mmconf();
+ 	amd_cpu_init(cpu);
++	vermeer_init_mca();
+ 
+ 	/* Threads that share a register set the same bits, so they need no lock. */
+ 	for (size_t i = 0; i < ARRAY_SIZE(core_settings); i++)
+diff --git a/src/soc/amd/vermeer/include/soc/cpu.h b/src/soc/amd/vermeer/include/soc/cpu.h
+index 5080d001d2..6095a2dc7f 100644
+--- a/src/soc/amd/vermeer/include/soc/cpu.h
++++ b/src/soc/amd/vermeer/include/soc/cpu.h
+@@ -5,4 +5,6 @@
+ 
+ #define VERMEER_B0_CPUID	CPUID_FROM_FMS(0x19, 0x21, 0)
+ 
++void vermeer_init_mca(void);
++
+ #endif /* AMD_VERMEER_CPU_H */
+diff --git a/src/soc/amd/vermeer/mca.c b/src/soc/amd/vermeer/mca.c
+new file mode 100644
+index 0000000000..c4a63c5c0c
+--- /dev/null
++++ b/src/soc/amd/vermeer/mca.c
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <amdblocks/msr_zen.h>
++#include <cpu/x86/msr.h>
++#include <soc/cpu.h>
++#include <types.h>
++
++/* MCAX_CONFIG_MSR */
++#define TRANSPARENT_ERRORS_SUPPORTED	BIT(1)
++#define DEFERRED_ERRORS_SUPPORTED	BIT(2)
++#define LOG_TRANSPARENT_ERRORS		(1ULL << 33)
++#define LOG_DEFERRED_ERRORS_IN_STATUS	(1ULL << 34)
++
++/* Upper half of MCAX_IPID_MSR: the unit that a bank belongs to */
++#define UNIT(hardware_id, type)		((type) << 16 | (hardware_id))
++#define UNIT_LS				UNIT(0xb0, 0x10)
++#define UNIT_L2				UNIT(0xb0, 2)
++#define UNIT_FP				UNIT(0xb0, 6)
++#define UNIT_L3				UNIT(0xb0, 7)
++#define UNIT_COHERENT_SLAVE		UNIT(0x2e, 2)
++#define UNIT_NBIO			UNIT(0x18, 0)
++
++/* The bits have the names from AMD's public manuals. */
++static const struct {
++	uint32_t unit;
++	uint32_t errors;
++} masked_errors[] = {
++	{ UNIT_LS, BIT(19) | BIT(20) | BIT(21) },	/* SystemReadDataError Load, Scb, Wcb */
++	{ UNIT_L2, BIT(3) },				/* Hwa */
++	{ UNIT_FP, BIT(6) },				/* HWA */
++	{ UNIT_L3, BIT(7) },				/* Hwa */
++	{ UNIT_COHERENT_SLAVE, BIT(1) },		/* FTI_ADDR_VIOL */
++	/* Without this, the OS reports a corrected PCIe error in every start. */
++	{ UNIT_NBIO, BIT(1) | BIT(2) },			/* PCIE_Sideband, ErrEvent */
++};
++
++/* A thread reads zero from the banks that belong to another one. */
++void vermeer_init_mca(void)
++{
++	const unsigned int banks = mca_get_bank_count();
++
++	for (unsigned int bank = 0; bank < banks; bank++) {
++		const uint32_t unit = rdmsr(MCAX_IPID_MSR(bank)).hi;
++		const uint32_t config = rdmsr(MCAX_CONFIG_MSR(bank)).lo;
++
++		if (config & TRANSPARENT_ERRORS_SUPPORTED)
++			msr_unset(MCAX_CONFIG_MSR(bank), LOG_TRANSPARENT_ERRORS);
++		if (config & DEFERRED_ERRORS_SUPPORTED)
++			msr_set(MCAX_CONFIG_MSR(bank), LOG_DEFERRED_ERRORS_IN_STATUS);
++
++		for (size_t i = 0; i < ARRAY_SIZE(masked_errors); i++)
++			if (masked_errors[i].unit == unit)
++				wrmsr(MCA_CTL_MASK_MSR(bank),
++				      (msr_t){ .lo = masked_errors[i].errors });
++	}
++}

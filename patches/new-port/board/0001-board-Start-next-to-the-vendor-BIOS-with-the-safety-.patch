@@ -1628,6 +1628,3 @@ index d6f4af5af6..829412bc90 100644
  
  /* See ap_reset.S */
  extern struct {
--- 
-2.56.1
-

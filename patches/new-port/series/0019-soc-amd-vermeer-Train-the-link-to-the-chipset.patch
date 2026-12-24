@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 14:56:28 +0300
+Subject: [PATCH] soc/amd/vermeer: Train the link to the chipset
+
+The DXIO firmware trains this link before the others and then accesses
+the chipset through it. It needs a bus number for that before the PCI
+enumeration, and the address of the chipset in the configuration of the
+link.
+
+Like the vendor firmware, start the link at Gen1 and change it to Gen3
+after the devices are initialized. By then, the chipset runs its own
+firmware, which a driver in a following change loads.
+
+TEST=With the whole series, started by the PSP directories of the vendor
+firmware, a Gigabyte B550 AORUS ELITE V2 with a Ryzen 9 5950X boots
+Linux 7.3 with the link to the B550 at Gen3 x4.
+---
+ .../gigabyte/b550_aorus_elite_v2/ports.c      |  1 +
+ src/soc/amd/vermeer/chip.c                    |  1 +
+ src/soc/amd/vermeer/dxio.c                    | 60 +++++++++++++++++++
+ src/soc/amd/vermeer/include/soc/dxio.h        |  3 +
+ src/soc/amd/vermeer/pcie.h                    |  3 +
+ 5 files changed, 68 insertions(+)
+
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/ports.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/ports.c
+index 3718b70f82..190b725d70 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/ports.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/ports.c
+@@ -22,6 +22,7 @@ static const struct vermeer_pcie_port ports[] = {
+ 		.last_lane = 11,
+ 		.devfn = PCI_DEVFN(1, 2),
+ 		.reset_gpio = GPIO_140,
++		.chipset = true,
+ 	},
+ };
+ 
+diff --git a/src/soc/amd/vermeer/chip.c b/src/soc/amd/vermeer/chip.c
+index aa37a5f93f..88cf466942 100644
+--- a/src/soc/amd/vermeer/chip.c
++++ b/src/soc/amd/vermeer/chip.c
+@@ -59,6 +59,7 @@ static void soc_init(void *chip_info)
+ 
+ static void soc_final(void *chip_info)
+ {
++	vermeer_speed_up_chipset_link();
+ 	vermeer_hide_unused_bridges();
+ }
+ 
+diff --git a/src/soc/amd/vermeer/dxio.c b/src/soc/amd/vermeer/dxio.c
+index c036b5d003..8db8ced715 100644
+--- a/src/soc/amd/vermeer/dxio.c
++++ b/src/soc/amd/vermeer/dxio.c
+@@ -17,6 +17,11 @@
+ #include "pcie.h"
+ 
+ #define DXIO_TIMEOUT_MS			10000
++#define LINK_SPEED_TIMEOUT_MS		1000
++#define CHIPSET_LINK_SPEED		3
++
++/* Bus number of the chipset until the PCI enumeration */
++#define EARLY_CHIPSET_BUS		2
+ 
+ /* The DXIO firmware reads and writes this with DMA. */
+ static struct dxio_config config;
+@@ -107,6 +112,10 @@ static void build_config(const struct vermeer_pcie_port *ports, size_t count)
+ 				     DXIO_LINK_OFF_UNUSED,
+ 			.eq_caps = DXIO_EQ_MODE(3) | DXIO_EQ_OVERRIDE,
+ 		};
++		/* The chipset gets its firmware at Gen1 and is faster afterwards. */
++		if (ports[i].chipset)
++			config.engines[i].link_caps |= DXIO_LINK_EARLY_TRAIN |
++						       DXIO_LINK_MAX_SPEED(1);
+ 	}
+ }
+ 
+@@ -152,6 +161,30 @@ static enum cb_err start_training(void)
+ 	return dxio_simple_rpc(DXIO_OP_SM_START);
+ }
+ 
++static void set_downstream_bus(struct device *root, uint8_t bus)
++{
++	pci_write_config8(root, PCI_SECONDARY_BUS, bus);
++	pci_write_config8(root, PCI_SUBORDINATE_BUS, bus);
++}
++
++/* The DXIO firmware goes on to access the chipset behind the link that it trained first. */
++static enum cb_err dxio_set_chipset_bus(const struct vermeer_pcie_port *ports)
++{
++	if (dxio_get_config())
++		return CB_ERR;
++
++	for (size_t i = 0; i < config.engine_count; i++) {
++		struct device *root = pcidev_path_on_root(ports[i].devfn);
++
++		if (!ports[i].chipset || !root)
++			continue;
++		set_downstream_bus(root, EARLY_CHIPSET_BUS);
++		config.engines[i].devfn = EARLY_CHIPSET_BUS << 8;
++	}
++
++	return dxio_load_config();
++}
++
+ static enum cb_err train_links(const struct vermeer_pcie_port *ports)
+ {
+ 	struct pcie_port assigned[DXIO_MAX_ENGINES];
+@@ -192,6 +225,9 @@ static enum cb_err train_links(const struct vermeer_pcie_port *ports)
+ 			pcie_map_ports(assigned, count);
+ 		} else if (event == DXIO_EVENT_SM && state == DXIO_SM_CONFIGURED) {
+ 			pcie_configure_ports(assigned, count);
++		} else if (event == DXIO_EVENT_SM && state == DXIO_SM_EARLY_TRAINED) {
++			if (dxio_set_chipset_bus(ports))
++				return CB_ERR;
+ 		}
+ 
+ 		if (dxio_simple_rpc(DXIO_OP_SM_RESUME))
+@@ -227,5 +263,29 @@ void vermeer_train_pcie_links(void)
+ 		if (!dev)
+ 			continue;
+ 		dev->enabled = trained;
++		if (ports[i].chipset)
++			set_downstream_bus(dev, 0);
++	}
++}
++
++void vermeer_speed_up_chipset_link(void)
++{
++	size_t count;
++	const struct vermeer_pcie_port *ports = mainboard_get_pcie_ports(&count);
++
++	for (size_t i = 0; i < MIN(count, config.engine_count); i++) {
++		uint32_t args[SMU_NUM_ARGS] = { 0, DXIO_ENGINE_PCIE, CHIPSET_LINK_SPEED, i };
++		struct device *root = pcidev_path_on_root(ports[i].devfn);
++
++		if (!ports[i].chipset || !is_dev_enabled(root))
++			continue;
++
++		const unsigned int cap = pci_find_capability(root, PCI_CAP_ID_PCIE);
++
++		if (dxio_rpc(DXIO_OP_SET_LINK_SPEED, args) ||
++		    !wait_ms(LINK_SPEED_TIMEOUT_MS,
++			     (pci_read_config16(root, cap + PCI_EXP_LNKSTA) &
++			      LINK_STATUS_SPEED) == CHIPSET_LINK_SPEED))
++			printk(BIOS_ERR, "The chipset's link is still slow\n");
+ 	}
+ }
+diff --git a/src/soc/amd/vermeer/include/soc/dxio.h b/src/soc/amd/vermeer/include/soc/dxio.h
+index 93996cb9f7..5d95b1c846 100644
+--- a/src/soc/amd/vermeer/include/soc/dxio.h
++++ b/src/soc/amd/vermeer/include/soc/dxio.h
+@@ -15,11 +15,14 @@ struct vermeer_pcie_port {
+ 	uint8_t last_lane;
+ 	uint8_t devfn;		/* root port */
+ 	gpio_t reset_gpio;	/* low holds the device in reset */
++	bool chipset;
+ };
+ 
+ /* Implemented by the mainboard */
+ const struct vermeer_pcie_port *mainboard_get_pcie_ports(size_t *count);
+ 
+ void vermeer_train_pcie_links(void);
++/* The chipset's link starts at Gen1. It can be faster once the chipset has its firmware. */
++void vermeer_speed_up_chipset_link(void);
+ 
+ #endif /* AMD_VERMEER_DXIO_H */
+diff --git a/src/soc/amd/vermeer/pcie.h b/src/soc/amd/vermeer/pcie.h
+index f44c9f48e8..3fac92c200 100644
+--- a/src/soc/amd/vermeer/pcie.h
++++ b/src/soc/amd/vermeer/pcie.h
+@@ -8,6 +8,9 @@
+ #define PCIE_CORE_COUNT			2
+ #define PCIE_PORTS_PER_CORE		8
+ 
++/* Fields of PCI_EXP_LNKSTA */
++#define LINK_STATUS_SPEED		0x00f
++
+ /* SMN addresses: registers of a port, registers of a core */
+ #define PCIE_PORT_REG(core, port)	(0x11440000 + (core) * 0x400000 + (port) * 0x1000)
+ #define PCIE_CORE_REG(core)		(0x11480000 + (core) * 0x400000)

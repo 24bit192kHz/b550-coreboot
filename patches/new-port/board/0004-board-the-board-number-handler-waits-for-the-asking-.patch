@@ -89,6 +89,3 @@ index ad484de43c..bbd98133ab 100644
  void fch_apmc_smi_handler(void);
  void fch_power_button_handler(void);
  void fch_slp_typ_handler(void);
--- 
-2.56.1
-

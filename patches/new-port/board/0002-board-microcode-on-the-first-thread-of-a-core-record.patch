@@ -146,6 +146,3 @@ index 1a4f080ef1..25158eacf5 100644
  	if (!amd_microcode_update_needed(ucode))
  		return;
  
--- 
-2.56.1
-

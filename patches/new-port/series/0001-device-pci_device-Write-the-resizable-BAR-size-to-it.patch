@@ -61,6 +61,3 @@ index 577dac3377..80eaa15bb1 100644
  
  /* Root Complex Event Collector Endpoint Association */
  #define PCI_RCECEA_BITMAP 4
--- 
-2.56.1
-

@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Micha=C5=82=20Kope=C4=87?= <michal.kopec@3mdeb.com>
+Date: Tue, 21 Apr 2026 16:05:50 +0200
+Subject: [PATCH] util/amdfwtool: Add DXIO pubkey and PMU pubkey firmware types
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Vermeer PSP directories reference separate public-key entries for the
+DXIO PHY firmware (type 0x43) and the PMU firmware (type 0x4E). Add
+the enum values and the corresponding PSP_DXIOFW_PUBKEY / PMU_PUBKEY
+parser keys so that these entries can be declared in fw.cfg.
+
+Change-Id: I500b242e3bae4a1ea41b91e02db254e2c93fc5a2
+Signed-off-by: Michał Kopeć <michal.kopec@3mdeb.com>
+[Rebased on the parser table, squashed with the entries of the PSP
+firmware table (Ibca8e1ab48f167c90d76395c3f9ea1ae9aaffd2d)]
+---
+ src/vendorcode/amd/psp/psp_directory.h | 2 ++
+ util/amdfwtool/data_parse.c            | 2 ++
+ util/amdfwtool/soc.c                   | 2 ++
+ 3 files changed, 6 insertions(+)
+
+diff --git a/src/vendorcode/amd/psp/psp_directory.h b/src/vendorcode/amd/psp/psp_directory.h
+index 73d5db15bc..8a9cfc1448 100644
+--- a/src/vendorcode/amd/psp/psp_directory.h
++++ b/src/vendorcode/amd/psp/psp_directory.h
+@@ -112,11 +112,13 @@ enum amd_fw_type {
+ 	AMD_FW_PSP_VBIOS_BTLOADER = 0x3c,
+ 	AMD_FW_PSP_L2_PTR = 0x40,
+ 	AMD_FW_PSP_DXIO = 0x42,
++	AMD_FW_PSP_DXIO_PUBKEY = 0x43,
+ 	AMD_FW_PSP_USB_PHY = 0x44,
+ 	AMD_FW_PSP_TOS_SEC_POLICY = 0x45,
+ 	AMD_FW_PSP_DRTM_TA = 0x47,
+ 	AMD_FW_PSP_RECOVERYAB_A = 0x48,
+ 	AMD_FW_PSP_RECOVERYAB_B = 0x4A,
++	AMD_FW_PSP_PMU_PUBKEY = 0x4E,
+ 	AMD_FW_PSP_BIOS_TABLE = 0x49,
+ 	AMD_FW_PSP_KEYDB_BL = 0x50,
+ 	AMD_FW_PSP_KEYDB_TOS = 0x51,
+diff --git a/util/amdfwtool/data_parse.c b/util/amdfwtool/data_parse.c
+index 3d30fa8623..fea221322b 100644
+--- a/util/amdfwtool/data_parse.c
++++ b/util/amdfwtool/data_parse.c
+@@ -120,6 +120,8 @@ static const struct psp_fw_name_entry psp_fw_name_table[] = {
+ 	{ "PSP_MP5FW_SUB1_FILE",		AMD_FW_PSP_MP5,			1, 0 },
+ 	{ "PSP_MP5FW_SUB2_FILE",		AMD_FW_PSP_MP5,			2, 0 },
+ 	{ "PSP_DXIOFW_FILE",			AMD_FW_PSP_DXIO,			0, 0 },
++	{ "PSP_DXIOFW_PUBKEY",			AMD_FW_PSP_DXIO_PUBKEY,		0, 0 },
++	{ "PMU_PUBKEY",				AMD_FW_PSP_PMU_PUBKEY,		0, 0 },
+ 	{ "PSP_MPIOFW_FILE",			AMD_FW_PSP_MPIO,			0, 0 },
+ 	{ "PSP_RIB_FILE_SUB0",			AMD_FW_PSP_RIB,			0, 0 },
+ 	{ "PSP_RIB_FILE_SUB1",			AMD_FW_PSP_RIB,			1, 0 },
+diff --git a/util/amdfwtool/soc.c b/util/amdfwtool/soc.c
+index f8b98c6fe7..b8e8f37086 100644
+--- a/util/amdfwtool/soc.c
++++ b/util/amdfwtool/soc.c
+@@ -68,12 +68,14 @@ static amd_fw_entry default_amd_psp_fw_table[] = {
+ 	{ .type = AMD_FW_PSP_WHITELIST, .level = PSP_LVL2 | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_VBIOS_BTLOADER, .level = PSP_BOTH | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_DXIO, .level = PSP_BOTH | PSP_LVL2_AB },
++	{ .type = AMD_FW_PSP_DXIO_PUBKEY, .level = PSP_BOTH | PSP_LVL2_AB, .skip_hashing = true },
+ 	{ .type = AMD_FW_PSP_USB_PHY, .level = PSP_LVL2 | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_TOS_SEC_POLICY, .subprog = 0, .level = PSP_BOTH | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_TOS_SEC_POLICY, .subprog = 1, .level = PSP_BOTH | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_TOS_SEC_POLICY, .subprog = 2, .level = PSP_BOTH | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_DRTM_TA, .level = PSP_LVL2 | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_BIOS_TABLE, .level = PSP_LVL2_AB },
++	{ .type = AMD_FW_PSP_PMU_PUBKEY, .level = PSP_BOTH | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_KEYDB_BL, .level = PSP_BOTH | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_KEYDB_TOS, .level = PSP_LVL2 | PSP_LVL2_AB },
+ 	{ .type = AMD_FW_PSP_VERSTAGE, .level = PSP_BOTH | PSP_LVL2_AB },

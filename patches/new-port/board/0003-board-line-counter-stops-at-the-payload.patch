@@ -21,6 +21,3 @@ index fb04f979f4..24555517db 100644
  		write_unlogged_lines(++lines);
  }
  
--- 
-2.56.1
-

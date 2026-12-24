@@ -1,7 +1,7 @@
 # The patches, in plain words
 
-45 patches, in this order. Each is under 300 lines, builds, and passes coreboot's style check. For each one: what is wrong or missing, what the patch does, how we know it works.
-The patches of other people (4, 25, 35 to 41) keep their name and sign-off. You only sign that you pass them on.
+46 patches, in this order. Each is under 300 lines, builds, and passes coreboot's style check. For each one: what is wrong or missing, what the patch does, how we know it works.
+The patches of other people (4, 26, 36 to 42) keep their name and sign-off. You only sign that you pass them on.
 
 ## Bugs in coreboot that also hit other boards (can go up first, alone)
 
@@ -42,7 +42,7 @@ The patches of other people (4, 25, 35 to 41) keep their name and sign-off. You 
 2. So the first steps are small: find the end of the memory, switch on the serial port and the internal buses.
 3. Your processor has the same input/output part as Picasso, so its files are used instead of copies.
 4. All internal buses stay on, because Gigabyte's BIOS hangs if it finds one of them off.
-5. No board uses this code before patch 14.
+5. No board uses this code before patch 15.
 
 **7. Set up the FCH and the PCI windows**
 1. Sets the address ranges for the cards and the basic settings of the input/output part.
@@ -69,104 +69,111 @@ The patches of other people (4, 25, 35 to 41) keep their name and sign-off. You 
 1. Gigabyte's BIOS changes about 25 settings in each core that AMD does not explain publicly.
 2. The patch sets the same ones, with the names that Oxide and AMD published for related processors.
 3. Bits without a public name are marked UNKNOWN.
-4. They affect speed, sleep states and which errors are reported. Two bits stay different on purpose, as in Oxide's code.
+4. They affect speed and sleep states. Two bits stay different on purpose, as in Oxide's code.
 5. Tested: apart from those two bits, all 32 threads have the same values as under the stock BIOS.
 
-**11. Set up the I/O die**
+**11. Set up the machine check banks**
+1. The processor notes hardware errors in "machine check banks", and Linux reads them every five minutes.
+2. Without this patch Linux reports one harmless, corrected PCIe error after every start, always from the same place.
+3. Gigabyte's BIOS hides this error and a few similar ones. The patch hides the same ones, one table line per unit of the processor.
+4. Real errors are still reported: only the bits in that table are switched off.
+5. Tested from Linux: with these settings the message stays away, without them it comes back.
+
+**12. Set up the I/O die**
 1. The I/O die connects memory, PCIe and the devices inside the processor.
 2. It must know how much memory there is, or devices cannot write to it.
 3. The patch also routes interrupts and hides connections without a device.
 4. It tells the memory protection unit (IOMMU) where the input/output part sits.
 5. Tested: every device has its own protection group, as under stock.
 
-**12. Add ACPI tables**: tables that tell Linux what is in the PC. Uses AMD's shared ones. The internal buses are left out on purpose: Linux would switch them off, and Gigabyte's BIOS hangs at the next start then.
+**13. Add ACPI tables**: tables that tell Linux what is in the PC. Uses AMD's shared ones. The internal buses are left out on purpose: Linux would switch them off, and Gigabyte's BIOS hangs at the next start then.
 
-**13. Route the interrupts of the FCH**: gives the interrupt lines names for the log and writes the board's choice into the chip.
+**14. Route the interrupts of the FCH**: gives the interrupt lines names for the log and writes the board's choice into the chip.
 
-**14. Add B550 AORUS ELITE V2**
+**15. Add B550 AORUS ELITE V2**
 1. Your board itself: name, flash size, pins, interrupt lines.
 2. Pin 26 keeps all cards in reset until it is released.
 3. The pins for the card slot and the drive slot are handled one by one.
 4. From here on, the code is built for a real board.
 5. Everything else on the board follows in the patches below.
 
-**15. Set up the PCIe ports**: settings for speed, signal quality, error reporting and power saving that the training firmware does not make itself.
+**16. Set up the PCIe ports**: settings for speed, signal quality, error reporting and power saving that the training firmware does not make itself.
 
-**16. Describe the interface of the DXIO firmware**: the "language" of the firmware that trains the PCIe connections. Only names and structures, no action.
+**17. Describe the interface of the DXIO firmware**: the "language" of the firmware that trains the PCIe connections. Only names and structures, no action.
 
-**17. Train the PCIe links**
+**18. Train the PCIe links**
 1. Tells that firmware which lanes go to the graphics card, the drive and the chipset.
 2. Follows its steps and releases the resets when it asks for it.
 3. Slots without a card are switched off.
 4. If a step takes too long, it stops with a message instead of hanging.
 5. Tested: graphics card with 16 lanes and drive with 4 lanes, both at Gen4.
 
-**18. Train the link to the chipset**: this connection must come first, start slowly and is switched to full speed once the chipset has its own firmware. Same as Gigabyte does.
+**19. Train the link to the chipset**: this connection must come first, start slowly and is switched to full speed once the chipset has its own firmware. Same as Gigabyte does.
 
-**19. Start the power management**
+**20. Start the power management**
 1. Without it, all cores stay at their start clock and never boost.
 2. The patch gives the SMU the limits of your board (power, current) and switches on its functions.
 3. Core sleep starts last, because the calibration needs all cores awake.
 4. The numbers are those of Gigabyte's BIOS.
 5. Tested: 4.94 GHz on one core, 4.42 GHz on all. Stock reaches 4.92 to 5.00 and 4.40 to 4.45.
 
-**20. Add the generic PCC subspace structure** and **21. Let an SoC generate its CPPC entries**: two small additions to coreboot's shared code, needed for patch 22.
+**21. Add the generic PCC subspace structure** and **22. Let an SoC generate its CPPC entries**: two small additions to coreboot's shared code, needed for patch 22.
 
-**22. Offer CPPC**: lets Linux choose the clock of each core directly and know the best cores. Aleksandre Todadze found the registers.
+**23. Offer CPPC**: lets Linux choose the clock of each core directly and know the best cores. Aleksandre Todadze found the registers.
 
-**23. Describe the memory modules**: the list of your RAM modules for tools like `dmidecode`. Read from the copy the PSP made.
+**24. Describe the memory modules**: the list of your RAM modules for tools like `dmidecode`. Read from the copy the PSP made.
 
-**24. Start the USB controller of the CPU**: the four fast USB ports of the processor stay in reset until the SMU starts them.
+**25. Start the USB controller of the CPU**: the four fast USB ports of the processor stay in reset until the SMU starts them.
 
 ## The B550 chipset
 
-**25. Load Promontory firmware from the flash** (by Michał Żygowski): finds the chipset's firmware in the flash chip.
+**26. Load Promontory firmware from the flash** (by Michał Żygowski): finds the chipset's firmware in the flash chip.
 
-**26. Load the firmware of the B550 chipset**
+**27. Load the firmware of the B550 chipset**
 1. The chipset has a small processor but cannot store its program.
 2. After every reset the program has to be loaded again, or the USB ports are dead.
 3. The patch copies it over, starts it and checks that it runs.
 4. The names come from a public study of the same chip family.
 5. Tested: the devices you have connected work in GRUB and Linux. Not every single port was tried.
 
-**27. Hide PCIe ports without a device**: the chipset shows ten ports even when most are empty. The empty ones are hidden, so that device numbers are the same after power on and after a restart.
+**28. Hide PCIe ports without a device**: the chipset shows ten ports even when most are empty. The empty ones are hidden, so that device numbers are the same after power on and after a restart.
 
-**28. Documentation of the chipset**: there is none in public. One page: what we use and how it was found.
+**29. Documentation of the chipset**: there is none in public. One page: what we use and how it was found.
 
 ## Fans, voltage, sound
 
-**29. Support separate fan curves**, **30. Read the temperature of AMD CPUs**, **31. Add IT8688E**
+**30. Support separate fan curves**, **31. Read the temperature of AMD CPUs**, **32. Add IT8688E**
 1. The fan chip on your board was not supported.
 2. It is close to older chips of the same maker, so the shared code is extended instead of copied.
 3. New: curves with three points for each fan, and reading the processor's own temperature sensor.
 4. Safety: if there is no temperature, the fan runs at full speed instead of stopping.
 5. Tested: the chip shows 59 degrees when the processor's own sensor shows 59.25, and the fans follow it.
 
-**32. Control the fans**: your fan curves, and the pump at full speed. Also selects the control type that does not make the fans tick.
+**33. Control the fans**: your fan curves, and the pump at full speed. Also selects the control type that does not make the fans tick.
 
-**33. Set up the voltage controller**
+**34. Set up the voltage controller**
 1. The controller for the processor voltage forgets its settings when the power goes off.
 2. Without them the voltage under load is not what the processor expects.
 3. The patch writes Gigabyte's settings back before the processor gets fast.
 4. Five of the settings have no public meaning, and the patch says so.
 5. Tested with an earlier version after a real cold start: wrong values before, Gigabyte's values after.
 
-**34. Enable the onboard audio**: the sound chip and its connectors. Linux finds and uses it as under stock; nobody has listened at each connector.
+**35. Enable the onboard audio**: the sound chip and its connectors. Linux finds and uses it as under stock; nobody has listened at each connector.
 
 ## AMD's firmware
 
-**35 to 39** (by Michał Kopeć), **40** (by Michał Żygowski), **41** (by Michał Kopeć): teach coreboot's packing tool about your processor and the B550. Adapted to today's coreboot. What was changed stands in brackets in each message.
+**36 to 40** (by Michał Kopeć), **41** (by Michał Żygowski), **42** (by Michał Kopeć): teach coreboot's packing tool about your processor and the B550. Adapted to today's coreboot. What was changed stands in brackets in each message.
 
-**42. Extract the firmware files**: takes the single AMD parts out of a BIOS file.
+**43. Extract the firmware files**: takes the single AMD parts out of a BIOS file.
 
-**43. Build the PSP firmware from the vendor BIOS**
+**44. Build the PSP firmware from the vendor BIOS**
 1. AMD's closed parts for your processor are not in coreboot's collection.
 2. So the build takes them out of the BIOS file from Gigabyte's website. You give it the path.
 3. Only the parts that your processor needs are taken.
 4. Checked: each part is the same as in Gigabyte's file, only the memory settings are padded with empty bytes.
 5. **Never started on the real board.** The message says so. That needs your yes.
 
-**44. Documentation of the processor**, **45. Documentation of the board**: what is public, with sources, and what was tested.
+**45. Documentation of the processor**, **46. Documentation of the board**: what is public, with sources, and what was tested.
 
 ## Before you send anything
 

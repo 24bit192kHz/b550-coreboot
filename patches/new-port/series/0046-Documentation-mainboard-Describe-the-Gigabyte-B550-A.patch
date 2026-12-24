@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 14:56:33 +0300
+Subject: [PATCH] Documentation/mainboard: Describe the Gigabyte B550 AORUS
+ ELITE V2
+
+List what has been tested, the proprietary parts, how to write the flash
+chip, and the fan headers.
+---
+ .../mainboard/gigabyte/b550_aorus_elite_v2.md | 126 ++++++++++++++++++
+ Documentation/mainboard/index.md              |   1 +
+ 2 files changed, 127 insertions(+)
+ create mode 100644 Documentation/mainboard/gigabyte/b550_aorus_elite_v2.md
+
+diff --git a/Documentation/mainboard/gigabyte/b550_aorus_elite_v2.md b/Documentation/mainboard/gigabyte/b550_aorus_elite_v2.md
+new file mode 100644
+index 0000000000..4eb95859e5
+--- /dev/null
++++ b/Documentation/mainboard/gigabyte/b550_aorus_elite_v2.md
+@@ -0,0 +1,126 @@
++# Gigabyte B550 AORUS ELITE V2
++
++This page describes how to run coreboot on the [B550 AORUS ELITE V2], an AM4
++mainboard with the B550 chipset. The code is for revision 1.0.
++
++## Status
++
++Tested with a Ryzen 9 5950X, four 16 GiB DDR4-3200 modules and Linux 7.3:
++
++- All 32 threads with the clocks and the power limits of the vendor firmware
++- PCIEX16 at Gen4 x16 with Resizable BAR, M2A_CPU at Gen4 x4
++- M.2 and SATA drives, network and USB ports of the chipset
++- USB ports of the CPU
++- Onboard audio
++- Fan control and all temperature sensors
++- Restart
++- GRUB and edk2 as payload
++
++Untested:
++
++- **A complete image.** For all tests, coreboot's stages were in a free part
++  of the flash, and the PSP started them with the vendor firmware's own
++  directories. The PSP directories that the build makes have never been used
++  for a start.
++- Other processors of the Ryzen 5000 series
++- Power off
++- PS/2 keyboard and TPM header
++
++Not supported:
++
++- Ryzen 3000 (Matisse)
++- S3
++- A picture from coreboot itself. The processors have no graphics, and
++  coreboot does not run the option ROM of the card, so GRUB as payload has no
++  screen. With edk2 as payload, the GOP driver on the card provides it.
++
++## Required proprietary blobs
++
++The PSP firmware, the memory settings (APCB), the microcode and the firmware
++of the chipset come from the vendor's BIOS image for this very mainboard. Set
++`VERMEER_VENDOR_BIOS` to its path. An image for another mainboard contains
++the memory settings of that mainboard and must not be used. The build has
++been checked with version F20c.
++
++## Flashing coreboot
++
++```{eval-rst}
+++---------------------+--------------------------------+
++| Type                | Value                          |
+++=====================+================================+
++| Socketed flash      | no                             |
+++---------------------+--------------------------------+
++| Model               | MX25U25643G                    |
+++---------------------+--------------------------------+
++| Size                | 32 MiB                         |
+++---------------------+--------------------------------+
++| Voltage             | 1.8 V                          |
+++---------------------+--------------------------------+
++| Package             | WSON-8                         |
+++---------------------+--------------------------------+
++| In circuit flashing | untested                       |
+++---------------------+--------------------------------+
++| Internal flashing   | no, see below                  |
+++---------------------+--------------------------------+
++| Dual BIOS           | no                             |
+++---------------------+--------------------------------+
++```
++
++The chip sits between the M2A_CPU slot and the rear connectors, next to
++SYS_FAN2. The package has no legs, so a clip does not hold. A WSON-8 probe is
++needed.
++
++The chip has room for two images of 16 MiB. Ryzen 3000 and 5000 processors
++without graphics (Matisse and Vermeer) use the upper one, at 0x1000000.
++coreboot's image of 16 MiB has to be written there. The lower half is for
++other processors and can stay as it is.
++
++Do not use flashrom's internal programmer on this board, not even to read. Its
++driver for this FCH does not support addresses of 4 bytes. It would switch
++the chip to addresses of 3 bytes while the firmware uses it.
++
++## Fan headers
++
++The [IT8688E](../../superio/ite/it8688e.md) controls the fans. The curves are
++those that the owner of the tested board had selected in the vendor firmware.
++
++| Header   | Output | Temperature | Behavior                            |
++|----------|--------|-------------|-------------------------------------|
++| CPU_FAN  | 1      | CPU         | Curve                               |
++| SYS_FAN1 | 2      | CPU         | Always at full speed                |
++| SYS_FAN2 | 3      | CPU         | Curve                               |
++| SYS_FAN3 | 4      | Board       | Curve                               |
++| CPU_OPT  | 5      | CPU         | Always at full speed, for a pump    |
++
++Each header has a GPIO of the CPU (5, 21, 135, 138 and 141) that selects the
++type of control: PWM while the pin floats, voltage while it is low. coreboot
++selects PWM for all headers.
++
++## Voltage controller
++
++A Renesas RAA229004 at address 0x60 of the CPU's I2C bus 2 makes the CPU and
++SoC voltages. It forgets its settings when the power goes off. Before the CPU
++leaves its reset clock, coreboot writes the settings of the vendor firmware
++and lets the CPU control the voltages. The load lines are those for
++processors with 12 and 16 cores, whichever processor is installed.
++
++The bus shares its pins with SMBus 0. They are switched to I2C only for this
++setup.
++
++## Technology
++
++```{eval-rst}
+++--------------------+----------------------------------------------------+
++| CPU                | AMD Ryzen 5000 (AM4), :doc:`../../soc/amd/vermeer` |
+++--------------------+----------------------------------------------------+
++| Chipset            | AMD B550, :doc:`../../drivers/promontory19`        |
+++--------------------+----------------------------------------------------+
++| SuperIO            | ITE :doc:`../../superio/ite/it8688e`               |
+++--------------------+----------------------------------------------------+
++| Voltage controller | Renesas RAA229004                                  |
+++--------------------+----------------------------------------------------+
++| Coprocessor        | AMD PSP                                            |
+++--------------------+----------------------------------------------------+
++```
++
++[B550 AORUS ELITE V2]: https://www.gigabyte.com/Motherboard/B550-AORUS-ELITE-V2-rev-10
+diff --git a/Documentation/mainboard/index.md b/Documentation/mainboard/index.md
+index b11d071315..6e6e306be2 100644
+--- a/Documentation/mainboard/index.md
++++ b/Documentation/mainboard/index.md
+@@ -153,6 +153,7 @@ Laptop 13 Ryzen 7040 Series (Azalea) <framework/azalea/azalea.md>
+ 
+ GA-G41M-ES2L <gigabyte/ga-g41m-es2l.md>
+ GA-H61M-S2PV <gigabyte/ga-h61m-s2pv.md>
++B550 AORUS ELITE V2 <gigabyte/b550_aorus_elite_v2.md>
+ ```
+ 
+ ## HP

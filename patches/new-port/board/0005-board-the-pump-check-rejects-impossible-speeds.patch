@@ -46,6 +46,3 @@ index 67fbdd5468..f84213f169 100644
  	printk(BIOS_ERR, "Water pump: %u rpm\n", pump_rpm());
  }
  
--- 
-2.56.1
-

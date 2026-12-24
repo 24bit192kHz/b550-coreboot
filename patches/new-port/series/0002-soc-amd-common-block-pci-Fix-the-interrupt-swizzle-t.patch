@@ -32,6 +32,3 @@ index 5d5f35524b..f4fb2eba4b 100644
  };
  
  const struct pci_routing_info *get_pci_routing_info(unsigned int devfn)
--- 
-2.56.1
-

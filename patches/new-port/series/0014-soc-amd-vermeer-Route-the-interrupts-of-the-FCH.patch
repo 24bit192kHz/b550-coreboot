@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 14:56:27 +0300
+Subject: [PATCH] soc/amd/vermeer: Route the interrupts of the FCH
+
+The FCH has a table that assigns an interrupt to each of its devices and
+to the INTx lines behind it. Write the mainboard's choice to this table
+and to the interrupt line registers of the PCI devices before the
+devices are enabled. The names of the entries are for the log.
+---
+ src/soc/amd/vermeer/fch.c | 52 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/src/soc/amd/vermeer/fch.c b/src/soc/amd/vermeer/fch.c
+index b6abf91904..31ef8997a8 100644
+--- a/src/soc/amd/vermeer/fch.c
++++ b/src/soc/amd/vermeer/fch.c
+@@ -2,13 +2,16 @@
+ 
+ #include <amdblocks/acpi.h>
+ #include <amdblocks/acpimmio.h>
++#include <amdblocks/amd_pci_util.h>
+ #include <amdblocks/aoac.h>
+ #include <amdblocks/gpio.h>
+ #include <amdblocks/i2c.h>
+ #include <amdblocks/reset.h>
+ #include <amdblocks/smi.h>
++#include <bootstate.h>
+ #include <cpu/x86/smm.h>
+ #include <device/device.h>
++#include <soc/amd_pci_int_defs.h>
+ #include <soc/aoac_defs.h>
+ #include <soc/iomap.h>
+ #include <soc/smi.h>
+@@ -16,6 +19,41 @@
+ #include <static.h>
+ #include <types.h>
+ 
++static const struct irq_idx_name irq_association[] = {
++	{ PIRQ_A,	"INTA#" },
++	{ PIRQ_B,	"INTB#" },
++	{ PIRQ_C,	"INTC#" },
++	{ PIRQ_D,	"INTD#" },
++	{ PIRQ_E,	"INTE#" },
++	{ PIRQ_F,	"INTF#/GENINT2" },
++	{ PIRQ_G,	"INTG#" },
++	{ PIRQ_H,	"INTH#" },
++	{ PIRQ_MISC,	"Misc" },
++	{ PIRQ_MISC0,	"Misc0" },
++	{ PIRQ_SIRQA,	"Ser IRQ INTA" },
++	{ PIRQ_SIRQB,	"Ser IRQ INTB" },
++	{ PIRQ_SIRQC,	"Ser IRQ INTC" },
++	{ PIRQ_SIRQD,	"Ser IRQ INTD" },
++	{ PIRQ_SCI,	"SCI" },
++	{ PIRQ_SMBUS,	"SMBUS" },
++	{ PIRQ_ASF,	"ASF" },
++	{ PIRQ_PMON,	"PerMon" },
++	{ PIRQ_SATA,	"SATA" },
++	{ PIRQ_GPIO,	"GPIO" },
++	{ PIRQ_I2C0,	"I2C0" },
++	{ PIRQ_I2C1,	"I2C1" },
++	{ PIRQ_I2C2,	"I2C2" },
++	{ PIRQ_I2C3,	"I2C3" },
++	{ PIRQ_UART0,	"UART0" },
++	{ PIRQ_UART1,	"UART1" },
++};
++
++const struct irq_idx_name *sb_get_apic_reg_association(size_t *size)
++{
++	*size = ARRAY_SIZE(irq_association);
++	return irq_association;
++}
++
+ static void fch_init_acpi_ports(void)
+ {
+ 	pm_write16(PM_EVT_BLK, ACPI_PM_EVT_BLK);
+@@ -60,3 +98,17 @@ void fch_init(void *chip_info)
+ 	acpi_pm_gpe_add_events_print_events();
+ 	gpio_add_events();
+ }
++
++static void set_pci_irqs(void *unused)
++{
++	/* Write PCI_INTR regs 0xC00/0xC01 */
++	write_pci_int_table();
++
++	/* pirq_data is consumed by `write_pci_cfg_irqs` */
++	populate_pirq_data();
++
++	/* Write IRQs for all devicetree enabled devices */
++	write_pci_cfg_irqs();
++}
++
++BOOT_STATE_INIT_ENTRY(BS_DEV_ENABLE, BS_ON_ENTRY, set_pci_irqs, NULL);
