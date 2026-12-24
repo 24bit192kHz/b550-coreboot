@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """
 Put the boot switch (hook/) into the stock BIOS and coreboot into the free end of the flash.
 

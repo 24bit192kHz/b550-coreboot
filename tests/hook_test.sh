@@ -1,6 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # The boot switch (hook/) on the real CPU through KVM, see tests/hook_kvm.c.
-# Usage: tests/hook_test.sh [HOOKED-IMAGE FLASH]   (default: the careful build)
+# Usage: tests/hook_test.sh [HOOKED-IMAGE FLASH]   (default: the last build)
 cd "$(dirname "$0")/.." || exit 1
 stock=re/reset-image-0x62.bin; hooked=${1:-out/switch-image.bin}; flash=${2:-out/b550-dual-32M.rom}; mkdir -p build/hook
 T=$(mktemp -d build/hook/t.XXXXXX); trap 'rm -rf "$T"' EXIT

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * LOCAL BUILDS for one board: Gigabyte B550 AORUS ELITE V2, MX25U25643G behind the AMD SPI100 controller.
  * They can read the chip, and erase or program only the areas listed here. Every other SPI opcode, and

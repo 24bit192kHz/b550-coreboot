@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Print the coreboot log: showlog.py dump.rom (32 MiB readback) or showlog.py log.bin (from read_log.sh or b550_flash.py log)
 
 It holds up to three starts, one after the other. The dual image logs to 0xa10000-0xa90000, the older bring-up

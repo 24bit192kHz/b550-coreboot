@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Choose what the next start of the board runs: the stock BIOS or coreboot. Run as root on the board.
 
   b550_boot.py status            what is armed, and what the last start left behind
   b550_boot.py check             next start: test the coreboot image in the chip, then boot stock as usual
-  b550_boot.py once [seabios]    next start: coreboot, one time only (seabios: with SeaBIOS instead of UEFI)
-  b550_boot.py once groups=HEX   the same, with these groups of F20c settings instead of the image's own choice. Add up:
-                                 1 data fabric ports, 2 credits, 4 PCIe root complex, 8 link settings, 10 chipset link at
-                                 Gen3, 20 I/O memory unit, 40 USB signals, 80 CPU power management. The careful
-                                 image uses 80, the fast one all of them (ff).
+  b550_boot.py once              next start: coreboot, one time only. GRUB alone: Linux starts fastest, no picture before Linux
+  b550_boot.py once uefi|menu    the same with the UEFI below GRUB: picture, menu, USB sticks (menu: the UEFI's own menu)
   b550_boot.py always            every start: coreboot, until 3 starts in a row were not confirmed
   b550_boot.py stock-first       stock once, then as "always" (after a power loss: stock sets up the fans)
   b550_boot.py confirm           this start went well: give coreboot its 3 tries back
@@ -48,9 +46,9 @@ def disarm(c):
     for i in (MAGIC, MODE, INV, TRIES): c.wr(i, 0)
     return armed(c) == 0
 
-def arm(c, mode, seabios=False, groups=None):
+def arm(c, mode, choice=0, groups=None):
     if not disarm(c): return False
-    want = {RESULT: 0, GROUPS: groups or 0, PAYLOAD: ord('S') if seabios else 0 if groups is None else ord('G'), TRIES: 3, INV: mode ^ 0xff, MODE: mode, MAGIC: ARMED}
+    want = {RESULT: 0, GROUPS: groups or 0, PAYLOAD: choice if groups is None else ord('G'), TRIES: 3, INV: mode ^ 0xff, MODE: mode, MAGIC: ARMED}
     for i, v in want.items(): c.wr(i, v)	# the magic goes last: half of this means stock
     if all(c.rd(i) == v for i, v in want.items()): return True
     disarm(c); return False
@@ -66,13 +64,13 @@ def running():
 def main():
     a = sys.argv[1:]
     if not a or a[0] not in ('status', 'check', 'once', 'always', 'stock-first', 'confirm', 'off', 'mark', 'markcheck') \
-       or len(a) > 2 or (a[1:] and (a[0] != 'once' or not re.fullmatch('seabios|groups=[0-9a-f]?[0-9a-f]', a[1]))): sys.exit(__doc__)
+       or len(a) > 2 or (a[1:] and (a[0] != 'once' or not re.fullmatch('uefi|menu|groups=[0-9a-f]?[0-9a-f]', a[1]))): sys.exit(__doc__)
     if not FILE and os.geteuid(): sys.exit('run this as root')
     if not FILE and not right_board(): sys.exit('this is not the B550 AORUS ELITE V2: nothing was read or written')
-    c, cmd, sea = Cmos(), a[0], a[1:] == ['seabios']; groups = int(a[1][7:], 16) if a[1:] and not sea else None
+    c, cmd, choice = Cmos(), a[0], {'uefi': ord('U'), 'menu': ord('M')}.get(a[1] if a[1:] else '', 0); groups = int(a[1][7:], 16) if a[1:] and not choice else None
     if cmd in ('check', 'once', 'always', 'stock-first'):
         m = {'check': CHECK, 'once': ONCE, 'always': ALWAYS, 'stock-first': STOCK_FIRST}[cmd]
-        if not arm(c, m, sea, groups): sys.exit('FAILED: the CMOS did not keep the values. Disarmed, the next start is stock.')
+        if not arm(c, m, choice, groups): sys.exit('FAILED: the CMOS did not keep the values. Disarmed, the next start is stock.')
     elif cmd == 'off':
         if not disarm(c): sys.exit('FAILED: the CMOS did not take the values')
     elif cmd == 'confirm':
@@ -94,7 +92,7 @@ def main():
         print('KEPT: the stock BIOS leaves the bytes of the boot switch alone. Test values removed.'); return
     m = armed(c)
     print('running now:  ', running())
-    print('next start:   ', MODES.get(m, 'stock') + (f', {c.rd(TRIES)} tries left' if m == ALWAYS else '') + ({ord('S'): ', with SeaBIOS', ord('G'): f', F20c settings: groups {c.rd(GROUPS):02x}'}.get(c.rd(PAYLOAD), '') if m == ONCE else ''))
+    print('next start:   ', MODES.get(m, 'stock') + (f', {c.rd(TRIES)} tries left' if m == ALWAYS else '') + ({ord('U'): ', with the UEFI', ord('M'): ', with the UEFI menu', ord('G'): f', F20c settings: groups {c.rd(GROUPS):02x}'}.get(c.rd(PAYLOAD), '') if m == ONCE else ''))
     print('last result:  ', RESULTS.get(c.rd(RESULT), 'none'))
 
 if __name__ == '__main__': main()

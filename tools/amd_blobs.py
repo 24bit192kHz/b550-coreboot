@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
 import struct,sys,hashlib,collections
 rom=open(sys.argv[1],'rb').read(); B=1<<24
 u=lambda o:struct.unpack_from('<I',rom,o)[0]

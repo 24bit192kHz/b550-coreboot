@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /* Unit test of tools/b550_dual_fence.h: every opcode, and every 4 KiB block and page of 64 MiB. */
 #include <stdio.h>
 #include <string.h>

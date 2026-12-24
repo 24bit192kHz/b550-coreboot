@@ -1,11 +1,12 @@
 #!/bin/bash
-# Boot the bring-up image in the emulator: once normally, once per injected fault, once per
+# SPDX-License-Identifier: GPL-2.0-only
+# Boot an image in the emulator: once normally, once per injected fault, once per
 # way of answering registers nobody has a value for, and once with the FCH registers and
 # the fan chip empty as after a power loss, and that again with a CPU sensor that never answers.
 # DIR=dir puts the results there instead of build/emu.
 # ONLY="logfull ok" emu/faults.sh IMAGE   runs these again and checks all 20; results older than the image do not count.
 cd "$(dirname "$0")/.." || exit 1
-R=${DIR:-build/emu}; IMG=${1:-out/b550-bringup-32M.rom}; S=${2:-400}
+R=${DIR:-build/emu}; IMG=${1:-out/b550-dual-32M.rom}; S=${2:-400}
 F="smu-dead smu-reject dxio-stuck nolink noapob logfull spi-dead usbfw usbdead nowatch novrm ucode-once ucode-dead"
 U="live ones rnd1 rnd2"
 mkdir -p $R
@@ -29,6 +30,15 @@ bad=0
 # control register and off, start, full, duty, slope, smooth of the five fans; then what starts the chip and its CPU sensor
 CURVES='d0 00145a750000 | d0 000001000000 | d0 001464680000 | 40 00143cff0000 | d0 000001000000 main 01 77 c3 sensors 18 bank2 02 pump on'
 COLD_CURVES='d0 00145a750000 | d0 000001000000 | d0 001464680000 | 40 000000ff0000 | d0 000001000000 main 19 77 c0 sensors 18 bank2 02 pump on'
+# the graphics card of the PC that baseline/ is from
+CARD=$(python3 -I - baseline/lspci-xxxx.txt <<'P'
+import re, sys
+for b in open(sys.argv[1]).read().split("\n\n"):
+    h = re.search(r"^00: (..) (..) (..) (..)", b, re.M)
+    if h and "VGA compatible" in b.split("\n")[0]: print("%s%s/%s%s" % (h[2], h[1], h[4], h[3])); break
+P
+)
+M=src/coreboot/src/mainboard/gigabyte/b550_aorus_elite_v2/dual/Makefile.mk; PUMP=1; [ -f $M ] && ! grep -q "pump.c" $M && PUMP=    # built without the pump check?
 EMPTY='00 000000000000 | 00 000000000000 | 00 000000000000 | 00 000000000000 | 00 000000000000 main 18 77 40 sensors 00 bank2 00 pump'
 if grep -aq '^\[CMOSW\] 0x4 = 0x3f' $R/ramwrite.out && grep -aq '^\[SMBUSW\] WRITE 0x15 register 1 = 0x3f' $R/ramwrite.out && grep -aq '^\[FANW\] 0x15 = 0x0' $R/ramwrite.out
 then echo "a bad write to the RAM or fan settings is seen"; else echo "THE RAM AND FAN SETTINGS CHECK DOES NOT WORK"; bad=1; fi
@@ -74,7 +84,7 @@ for f in ok $F $U cold notemp nopump always; do
   case $f in
     cold) grep -aqF "fans: $COLD_CURVES" $p.out || { printf 'FAN CURVES WRONG | '; bad=1; };;
     notemp) grep -aqF "fans: $EMPTY on" $p.out && grep -aq 'Fan 5: no temperature, running at full speed' $p.log || { printf 'NO SAFE FANS WITHOUT A TEMPERATURE | '; bad=1; };;
-    nopump) grep -aqF "fans: $EMPTY OFF" $p.out && grep -aq "The water pump doesn't turn, resetting the fan controller" $p.log || { printf 'STOPPED PUMP NOT SEEN | '; bad=1; };;
+    nopump) [ -z "$PUMP" ] || grep -aqF "fans: $EMPTY OFF" $p.out && grep -aq "The water pump doesn't turn, resetting the fan controller" $p.log || { printf 'STOPPED PUMP NOT SEEN | '; bad=1; };;
     *) grep -aqF "fans: $CURVES" $p.out || { printf 'FAN CURVES WRONG | '; bad=1; };;
   esac
   # CPU voltage controller: as F20c leaves it, written only where it differed, pins and page put back
@@ -84,9 +94,9 @@ for f in ok $F $U cold notemp nopump always; do
   case $f in logfull|spi-dead) ;; *) grep -aq 'RAM: voltage register 0f' $p.log || { printf 'NO RAM VOLTAGE | '; bad=1; }
     grep -aq 'RAM: training from flash, training state 05 -> 04' $p.log || { printf 'RAM TRAINING NOT CONFIRMED | '; bad=1; };; esac
   # a cold chipset shows ten ports: the unused ones must be off before the buses get their numbers
-  case $f in cold|notemp|nopump) grep -aq 'PCIe ports with a device: 110$' $p.log && ! grep -aqE '03:0[0239]\.0 \[1022/43ea\] enabled' $p.log && grep -aq '06:00.0 \[10de/2208\] enabled' $p.log && grep -aq '02:00.1 \[1022/43eb\] enabled' $p.log || { printf 'CHIPSET PORTS WRONG | '; bad=1; };; esac
+  case $f in cold|notemp|nopump) grep -aq 'PCIe ports with a device: 110$' $p.log && ! grep -aqE '03:0[0239]\.0 \[1022/43ea\] enabled' $p.log && grep -aq "\[$CARD\] enabled" $p.log && grep -aq '02:00.1 \[1022/43eb\] enabled' $p.log || { printf 'CHIPSET PORTS WRONG | '; bad=1; };; esac
   # with a full or dead log area there is no saved log to look in
-  [ $f = logfull ] || [ $f = spi-dead ] || grep -aq 'Water pump: ' $p.log || { printf 'NO FAN REPORT | '; bad=1; }
+  [ -z "$PUMP" ] || [ $f = logfull ] || [ $f = spi-dead ] || grep -aq 'Water pump: ' $p.log || { printf 'NO FAN REPORT | '; bad=1; }
   grep -aE 'STOP|FAULT|Traceback|Error' $p.out | head -2 | tr '\n' ' '
   grep -aoE '^flash:.*' $p.out | head -1; echo
   [ $bad = 0 ] || failed="$failed $f"

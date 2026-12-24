@@ -145,10 +145,10 @@ index 64d7474..895f8ae 100644
            if (!EFI_ERROR (Status)) {
 diff --git a/MdePkg/Include/Library/B550Crumb.h b/MdePkg/Include/Library/B550Crumb.h
 new file mode 100644
-index 0000000..60aa3a0
+index 0000000..4bcc01c
 --- /dev/null
 +++ b/MdePkg/Include/Library/B550Crumb.h
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,143 @@
 +/** @file
 +  Progress marks for the Gigabyte B550 AORUS ELITE V2, which has no serial header in use.
 +
@@ -216,6 +216,8 @@ index 0000000..60aa3a0
 +  __asm__ __volatile__ ("push %0; popf" :: "r" (Flags) : "memory", "cc");
 +}
 +
++#define B550_CHOICE             0xEE  // what this start should do, written by tools/b550_boot.py
++
 +#define B550_DETAIL_MAGIC       0xF2
 +#define B550_DETAIL_MAGIC_UEFI  0xCC
 +#define B550_DETAIL_COUNT       0xF3
@@ -247,6 +249,23 @@ index 0000000..60aa3a0
 +  __asm__ __volatile__ ("outb %b0, $0x72" :: "a" (Index));
 +  __asm__ __volatile__ ("outb %b0, $0x73" :: "a" (Value));
 +  __asm__ __volatile__ ("push %0; popf" :: "r" (Flags) : "memory", "cc");
++}
++
++STATIC
++inline
++UINT8
++B550Read (
++  IN UINT8  Index
++  )
++{
++  UINT8  Value;
++  UINTN  Flags;
++
++  __asm__ __volatile__ ("pushf; pop %0; cli" : "=r" (Flags) :: "memory");
++  __asm__ __volatile__ ("outb %b0, $0x72" :: "a" (Index));
++  __asm__ __volatile__ ("inb $0x73, %b0" : "=a" (Value));
++  __asm__ __volatile__ ("push %0; popf" :: "r" (Flags) : "memory", "cc");
++  return Value;
 +}
 +
 +//
@@ -659,10 +678,10 @@ index a7a1996..7447fca 100644
  
  /**
 diff --git a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
-index bb78bb9..0e940ca 100644
+index bb78bb9..3f64730 100644
 --- a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
 +++ b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
-@@ -9,8 +9,108 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+@@ -9,8 +9,122 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
  
  #include "PlatformBootManager.h"
  #include "PlatformConsole.h"
@@ -670,6 +689,20 @@ index bb78bb9..0e940ca 100644
 +#include <Protocol/BlockIo.h>
  #include <Protocol/FirmwareVolume2.h>
  
++/**
++  Write the time since the reset to the log. The TSC runs at 3.4 GHz on the Ryzen 9 5950X.
++
++  @param[in]  What  The step that has just been reached.
++**/
++STATIC
++VOID
++B550Time (
++  IN CONST CHAR8  *What
++  )
++{
++  DEBUG ((DEBUG_INFO, "Time: %6u ms %a\n", (UINT32)DivU64x32 (AsmReadTsc (), 3400000), What));
++}
++
 +/**
 +  Note in CMOS that a boot option is being started.
 +
@@ -687,23 +720,23 @@ index bb78bb9..0e940ca 100644
 +  STATIC UINT8  Attempt;
 +
 +  B550Crumb (B550UefiReadyToBoot);
++  B550Time ("starting a boot entry");
 +  Attempt = MIN (Attempt + 1, 15);
 +  B550Note (B550_DETAIL_STEP, B550_DETAIL_STEP_BOOT | Attempt);
 +}
 +
 +/**
-+  Put the installed Limine boot loader first in the boot order, as the owner's setup in the
-+  vendor firmware does. This firmware does not keep boot entries over a restart, and without one
-+  it tries every removable drive first and then only \\EFI\\BOOT\\BOOTX64.EFI, which installers
-+  update less often.
++  Put the installed GRUB first in the boot order, as the owner's setup in the vendor firmware does.
++  This firmware does not keep boot entries over a restart, and without one it tries every
++  removable drive first and then only \\EFI\\BOOT\\BOOTX64.EFI.
 +**/
 +STATIC
 +VOID
-+AddLimineBootOption (
++AddGrubBootOption (
 +  VOID
 +  )
 +{
-+  STATIC CHAR16                    Path[] = L"\\EFI\\limine\\limine_x64.efi";
++  STATIC CHAR16                    Path[] = L"\\EFI\\GRUB\\grubx64.efi";
 +  EFI_STATUS                       Status;
 +  EFI_HANDLE                       *Handles;
 +  UINTN                            Count;
@@ -751,7 +784,7 @@ index bb78bb9..0e940ca 100644
 +               LoadOptionNumberUnassigned,
 +               LoadOptionTypeBoot,
 +               LOAD_OPTION_ACTIVE,
-+               L"Limine",
++               L"GRUB",
 +               DevicePath,
 +               NULL,
 +               0
@@ -771,51 +804,319 @@ index bb78bb9..0e940ca 100644
  /**
    Signal EndOfDxe event and install SMM Ready to lock protocol.
  
-@@ -379,6 +479,10 @@ PlatformBootManagerBeforeConsole (
-   EFI_INPUT_KEY                 Down;
-   EFI_BOOT_MANAGER_LOAD_OPTION  BootOption;
+@@ -225,140 +339,6 @@ PlatformRegisterFvBootOption (
+   }
+ }
+ 
+-EFI_HANDLE BootManagerEntryNotifyHandle1;
+-EFI_HANDLE BootManagerEntryNotifyHandle2;
+-EFI_HANDLE BootManagerContinueNotifyHandle;
+-
+-VOID
+-PlatformUnregisterBootManagerEntryNotifyCallback (
+-  VOID
+-  )
+-{
+-  EFI_STATUS                         Status;
+-  EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL  *SimpleEx;
+-
+-  Status = gBS->LocateProtocol (
+-                  &gEfiSimpleTextInputExProtocolGuid,
+-                  NULL,
+-                  (VOID **)&SimpleEx
+-                  );
+-  if (!EFI_ERROR (Status)) {
+-    Status = SimpleEx->UnregisterKeyNotify (SimpleEx, BootManagerEntryNotifyHandle1);
+-    Status = SimpleEx->UnregisterKeyNotify (SimpleEx, BootManagerEntryNotifyHandle2);
+-    Status = SimpleEx->UnregisterKeyNotify (SimpleEx, BootManagerContinueNotifyHandle);
+-  }
+-}
+-
+-EFI_STATUS
+-EFIAPI
+-BootManagerContinueNotifyCallback (
+-  EFI_KEY_DATA *KeyData
+-  )
+-{
+-  //
+-  // The user chose to boot directly, so clear the boot prompt text just like
+-  // when entering the Boot Manager Menu.
+-  //
+-  BootLogoClearProgress ();
+-
+-  return EFI_SUCCESS;
+-}
+-
+-EFI_STATUS
+-EFIAPI
+-BootManagerEntryNotifyCallback (
+-  EFI_KEY_DATA *KeyData
+-  )
+-{
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  White;
+-
+-  //
+-  // We can't call UnregisterKeyNotify () from this handler,
+-  // so work around it by only updating the progress message once
+-  //
+-  static UINTN UpdateProgressMessage = 1;
+-
+-  Black.Blue = Black.Green = Black.Red = Black.Reserved = 0;
+-  White.Blue = White.Green = White.Red = White.Reserved = 0xFF;
+-
+-  if (UpdateProgressMessage) {
+-    BootLogoUpdateProgress (
+-      White,
+-      Black,
+-      L"Entering Setup, Please Wait...",
+-      White,
+-      0,
+-      0
+-      );
+-    UpdateProgressMessage = 0;
+-  }
+-
+-  return EFI_SUCCESS;
+-}
+-
+-VOID
+-PlatformRegisterBootManagerEntryNotifyCallback (
+-  VOID
+-  )
+-{
+-  EFI_STATUS                         Status;
+-  EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL  *SimpleEx;
+-  EFI_KEY_DATA                       KeyData;
+-
+-  Status = gBS->LocateProtocol (
+-                  &gEfiSimpleTextInputExProtocolGuid,
+-                  NULL,
+-                  (VOID **)&SimpleEx
+-                  );
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  KeyData.Key.UnicodeChar         = CHAR_NULL;
+-  KeyData.KeyState.KeyShiftState  = 0;
+-  KeyData.KeyState.KeyToggleState = 0;
+-
+-  if (FixedPcdGetBool (PcdBootManagerEscape)) {
+-    KeyData.Key.ScanCode = SCAN_ESC;
+-  } else {
+-    KeyData.Key.ScanCode = SCAN_F2;
+-  }
+-
+-  Status = SimpleEx->RegisterKeyNotify (
+-                       SimpleEx,
+-                       &KeyData,
+-                       BootManagerEntryNotifyCallback,
+-                       &BootManagerEntryNotifyHandle1
+-                       );
+-
+-  KeyData.Key.ScanCode = SCAN_DOWN;
+-
+-  if (!EFI_ERROR (Status)) {
+-    Status = SimpleEx->RegisterKeyNotify (
+-                         SimpleEx,
+-                         &KeyData,
+-                         BootManagerEntryNotifyCallback,
+-                         &BootManagerEntryNotifyHandle2
+-                         );
+-  }
+-
+-  //
+-  // Clear the boot prompt text when the user presses ENTER to boot directly.
+-  //
+-  KeyData.Key.ScanCode    = SCAN_NULL;
+-  KeyData.Key.UnicodeChar = CHAR_CARRIAGE_RETURN;
+-
+-  if (!EFI_ERROR (Status)) {
+-    Status = SimpleEx->RegisterKeyNotify (
+-                         SimpleEx,
+-                         &KeyData,
+-                         BootManagerContinueNotifyCallback,
+-                         &BootManagerContinueNotifyHandle
+-                         );
+-  }
+-}
+-
+ /**
+   Do the platform specific action before the console is connected.
+ 
+@@ -375,10 +355,12 @@ PlatformBootManagerBeforeConsole (
+ {
+   EFI_STATUS                    Status;
+   EFI_INPUT_KEY                 Enter;
+-  EFI_INPUT_KEY                 CustomKey;
+-  EFI_INPUT_KEY                 Down;
+-  EFI_BOOT_MANAGER_LOAD_OPTION  BootOption;
    BOOLEAN                       ConsoleInitialized;
 +  EFI_EVENT                     ReadyToBootEvent;
 +
 +  B550Crumb (B550UefiBds);
++  B550Time ("boot manager");
 +  EfiCreateEventReadyToBootEx (TPL_CALLBACK, B550ReadyToBoot, NULL, &ReadyToBootEvent);
  
    //
    // Register ENTER as CONTINUE key
-@@ -470,6 +574,8 @@ PlatformBootManagerAfterConsole (
-   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  White;
+@@ -387,31 +369,6 @@ PlatformBootManagerBeforeConsole (
+   Enter.UnicodeChar = CHAR_CARRIAGE_RETURN;
+   EfiBootManagerRegisterContinueKeyOption (0, &Enter, NULL);
+ 
+-  if (FixedPcdGetBool (PcdBootManagerEscape)) {
+-    //
+-    // Map Esc to Boot Manager Menu
+-    //
+-    CustomKey.ScanCode    = SCAN_ESC;
+-    CustomKey.UnicodeChar = CHAR_NULL;
+-  } else {
+-    //
+-    // Map Esc to Boot Manager Menu
+-    //
+-    CustomKey.ScanCode    = SCAN_F2;
+-    CustomKey.UnicodeChar = CHAR_NULL;
+-  }
+-
+-  EfiBootManagerGetBootManagerMenu (&BootOption);
+-  EfiBootManagerAddKeyOptionVariable (NULL, (UINT16)BootOption.OptionNumber, 0, &CustomKey, NULL);
+-
+-  //
+-  // Also add Down key to Boot Manager Menu since some serial terminals don't support F2 key.
+-  //
+-  Down.ScanCode    = SCAN_DOWN;
+-  Down.UnicodeChar = CHAR_NULL;
+-  EfiBootManagerGetBootManagerMenu (&BootOption);
+-  EfiBootManagerAddKeyOptionVariable (NULL, (UINT16)BootOption.OptionNumber, 0, &Down, NULL);
+-
+   //
+   // Process update capsules that don't contain embedded drivers.
+   //
+@@ -429,11 +386,6 @@ PlatformBootManagerBeforeConsole (
+     }
+   }
+ 
+-  //
+-  // Register a callback to show a message when the Boot Manager Menu hotkey is pressed.
+-  //
+-  PlatformRegisterBootManagerEntryNotifyCallback ();
+-
+   //
+   // Install ready to lock.
+   // This needs to be done before option rom dispatched.
+@@ -466,12 +418,10 @@ PlatformBootManagerAfterConsole (
+   VOID
+   )
+ {
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  White;
    EFI_STATUS                     Status;
  
+-  Black.Blue = Black.Green = Black.Red = Black.Reserved = 0;
+-  White.Blue = White.Green = White.Red = White.Reserved = 0xFF;
 +  B550Crumb (B550UefiConsole);
-+
-   Black.Blue = Black.Green = Black.Red = Black.Reserved = 0;
-   White.Blue = White.Green = White.Red = White.Reserved = 0xFF;
++  B550Time ("screen and keyboard connected");
  
-@@ -483,8 +589,12 @@ PlatformBootManagerAfterConsole (
+   //
+   // Custom splash needs filesystems connected first. Default (or disabled)
+@@ -483,8 +433,13 @@ PlatformBootManagerAfterConsole (
      BootSplashApply ();
    } else {
      BootSplashApply ();
 +    B550Detail (B550_DETAIL_STEP, 1);
      EfiBootManagerConnectAll ();
 +    B550Detail (B550_DETAIL_STEP, 2);
++    B550Time ("all devices connected");
      EfiBootManagerRefreshAllBootOption ();
-+    AddLimineBootOption ();
++    AddGrubBootOption ();
 +    B550Detail (B550_DETAIL_STEP, 3);
    }
  
    //
-@@ -609,5 +719,6 @@ PlatformBootManagerUnableToBoot (
+@@ -538,43 +493,6 @@ PlatformBootManagerAfterConsole (
+       );
+   }
+ 
+-  if (FixedPcdGetBool (PcdBootManagerEscape)) {
+-    if (FixedPcdGetBool (PcdSerialTerminalPrintEnabled)) {
+-      Print (
+-        L"\n"
+-        L"    Esc              to enter Setup Option Menu.\n"
+-        L"    ENTER            to boot directly.\n"
+-        L"\n"
+-        );
+-    } else {
+-      BootLogoUpdateProgress (
+-        White,
+-        Black,
+-        L"Press ESC for Boot Options/Settings",
+-        White,
+-        0,
+-        0
+-        );
+-    }
+-  } else {
+-    if (FixedPcdGetBool (PcdSerialTerminalPrintEnabled)) {
+-      Print (
+-        L"\n"
+-        L"    F2 or Down      to enter Setup Option Menu.\n"
+-        L"    ENTER           to boot directly.\n"
+-        L"\n"
+-        );
+-    } else {
+-      BootLogoUpdateProgress (
+-        White,
+-        Black,
+-        L"Press F2 or Down for Boot Options/Settings",
+-        White,
+-        0,
+-        0
+-        );
+-    }
+-  }
+ }
+ 
+ /**
+@@ -588,11 +506,6 @@ PlatformBootManagerWaitCallback (
+   UINT16  TimeoutRemain
+   )
+ {
+-  if (TimeoutRemain == 0) {
+-    PlatformUnregisterBootManagerEntryNotifyCallback ();
+-    BootLogoClearProgress ();
+-  }
+-
+   return;
+ }
+ 
+@@ -609,5 +522,13 @@ PlatformBootManagerUnableToBoot (
    VOID
    )
  {
+-  return;
++  UINTN  Seconds;
++
 +  B550Crumb (B550UefiNoBoot);
-   return;
++  Print (L"\nNo GRUB and no other boot loader found on any drive.\nThe PC restarts in 30 seconds, or when a key is pressed.\n");
++  for (Seconds = 0; Seconds < 30 && gBS->CheckEvent (gST->ConIn->WaitForKey) == EFI_NOT_READY; Seconds++) {
++    gBS->Stall (1000000);
++  }
++
++  gRT->ResetSystem (EfiResetCold, EFI_NOT_FOUND, 0, NULL);
  }
 diff --git a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
-index d1a15df..a1ebf7e 100644
+index d1a15df..79ba5ea 100644
 --- a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
 +++ b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
-@@ -67,6 +67,7 @@
+@@ -61,12 +61,14 @@
+   gUefiPayloadBootSplashGuid
+ 
+ [Protocols]
++  gEfiEdidDiscoveredProtocolGuid
+   gEfiGenericMemTestProtocolGuid  ## CONSUMES
+   gEfiGraphicsOutputProtocolGuid  ## CONSUMES
+   gEfiBootLogoProtocolGuid        ## CONSUMES
    gEdkiiBootLogo2ProtocolGuid     ## CONSUMES
    gEdkiiPlatformLogoProtocolGuid  ## CONSUMES
    gEfiSimpleFileSystemProtocolGuid ## CONSUMES
@@ -823,6 +1124,209 @@ index d1a15df..a1ebf7e 100644
    gEfiDxeSmmReadyToLockProtocolGuid
    gEfiSmmAccess2ProtocolGuid
    gEfiSerialIoProtocolGuid
+diff --git a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformConsole.c b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformConsole.c
+index e92d12e..2031825 100644
+--- a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformConsole.c
++++ b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformConsole.c
+@@ -8,6 +8,8 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include "PlatformBootManager.h"
+ #include "PlatformConsole.h"
++#include <IndustryStandard/Acpi.h>
++#include <Protocol/EdidDiscovered.h>
+ #include <Guid/SerialPortLibVendor.h>
+ 
+ #define PCI_DEVICE_PATH_NODE(Func, Dev) \
+@@ -98,6 +100,181 @@ PrepareLpcBridgeDevicePath (
+   return EFI_SUCCESS;
+ }
+ 
++/**
++  Number of pixels of the monitor's native mode, from the first timing in its EDID.
++
++  @param[in]  Handle  Handle of a graphics output.
++
++  @return  Width * height, 0 if there is no usable EDID.
++**/
++STATIC
++UINT32
++NativePixels (
++  IN EFI_HANDLE  Handle
++  )
++{
++  EFI_EDID_DISCOVERED_PROTOCOL  *Edid;
++  UINT8                         *Timing;
++
++  if (EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiEdidDiscoveredProtocolGuid, (VOID **)&Edid)) ||
++      (Edid->Edid == NULL) || (Edid->SizeOfEdid < 128))
++  {
++    return 0;
++  }
++
++  Timing = Edid->Edid + 54;
++  if ((Timing[0] == 0) && (Timing[1] == 0)) {
++    return 0;
++  }
++
++  return (UINT32)(Timing[2] | (Timing[4] & 0xF0) << 4) * (UINT32)(Timing[5] | (Timing[7] & 0xF0) << 4);
++}
++
++/**
++  Find out whether a graphics output belongs to a card, and its number on that card.
++
++  @param[in]   Handle    Handle of a graphics output.
++  @param[in]   CardPath  Device path of the card.
++  @param[out]  Adr       The _ADR value the card's driver uses for this output.
++
++  @retval TRUE   It is an output of this card.
++**/
++STATIC
++BOOLEAN
++IsOutputOfCard (
++  IN  EFI_HANDLE                Handle,
++  IN  EFI_DEVICE_PATH_PROTOCOL  *CardPath,
++  OUT UINT32                    *Adr
++  )
++{
++  EFI_DEVICE_PATH_PROTOCOL  *Path;
++  UINTN                     CardSize;
++
++  CardSize = GetDevicePathSize (CardPath) - END_DEVICE_PATH_LENGTH;
++  if (EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiDevicePathProtocolGuid, (VOID **)&Path)) ||
++      (GetDevicePathSize (Path) < CardSize + sizeof (ACPI_ADR_DEVICE_PATH) + END_DEVICE_PATH_LENGTH) ||
++      (CompareMem (Path, CardPath, CardSize) != 0))
++  {
++    return FALSE;
++  }
++
++  Path = (EFI_DEVICE_PATH_PROTOCOL *)((UINT8 *)Path + CardSize);
++  if ((DevicePathType (Path) != ACPI_DEVICE_PATH) || (DevicePathSubType (Path) != ACPI_ADR_DP)) {
++    return FALSE;
++  }
++
++  *Adr = ReadUnaligned32 (&((ACPI_ADR_DEVICE_PATH *)Path)->ADR);
++  return TRUE;
++}
++
++/**
++  Look through the outputs of a card.
++
++  @param[in]   CardPath  Device path of the card.
++  @param[out]  LitAdr    The output that shows a picture.
++  @param[out]  BestAdr   The output whose monitor has the most pixels.
++
++  @retval TRUE   One output shows a picture.
++**/
++STATIC
++BOOLEAN
++LookAtOutputs (
++  IN  EFI_DEVICE_PATH_PROTOCOL  *CardPath,
++  OUT UINT32                    *LitAdr,
++  OUT UINT32                    *BestAdr
++  )
++{
++  EFI_HANDLE  *Handles;
++  UINTN       Count;
++  UINTN       Index;
++  UINT32      Adr;
++  UINT32      Pixels;
++  UINT32      BestPixels;
++  VOID        *Gop;
++  BOOLEAN     Lit;
++
++  Lit        = FALSE;
++  BestPixels = 0;
++  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiEdidDiscoveredProtocolGuid, NULL, &Count, &Handles))) {
++    return FALSE;
++  }
++
++  for (Index = 0; Index < Count; Index++) {
++    if (!IsOutputOfCard (Handles[Index], CardPath, &Adr)) {
++      continue;
++    }
++
++    Pixels = NativePixels (Handles[Index]);
++    DEBUG ((DEBUG_INFO, "Screen: output %08x, %u pixels", Adr, Pixels));
++    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiGraphicsOutputProtocolGuid, &Gop))) {
++      DEBUG ((DEBUG_INFO, ", in use"));
++      *LitAdr = Adr;
++      Lit     = TRUE;
++      // The driver's own choice stays if no other one is larger.
++      Pixels += (Pixels != 0) ? 1 : 0;
++    }
++
++    DEBUG ((DEBUG_INFO, "\n"));
++    if (Pixels > BestPixels) {
++      BestPixels = Pixels;
++      *BestAdr   = Adr;
++    }
++  }
++
++  FreePool (Handles);
++  return (BOOLEAN)(Lit && (BestPixels != 0));
++}
++
++/**
++  Move the picture to the monitor with the most pixels.
++
++  The graphics card's driver lights one output only, not always the one people look at. It takes
++  the number of another output as remaining device path.
++
++  @param[in]  Card  Handle of the card.
++**/
++STATIC
++VOID
++UseLargestScreen (
++  IN EFI_HANDLE  Card
++  )
++{
++  EFI_DEVICE_PATH_PROTOCOL  *CardPath;
++  struct {
++    ACPI_ADR_DEVICE_PATH        Output;
++    EFI_DEVICE_PATH_PROTOCOL    End;
++  } Wanted;
++  UINT32      Lit;
++  UINT32      Best;
++  EFI_STATUS  Status;
++
++  CardPath = DevicePathFromHandle (Card);
++  if (CardPath == NULL) {
++    return;
++  }
++
++  gBS->ConnectController (Card, NULL, NULL, FALSE);
++  if (!LookAtOutputs (CardPath, &Lit, &Best) || (Lit == Best)) {
++    return;
++  }
++
++  Wanted.Output.Header.Type    = ACPI_DEVICE_PATH;
++  Wanted.Output.Header.SubType = ACPI_ADR_DP;
++  SetDevicePathNodeLength (&Wanted.Output.Header, sizeof (Wanted.Output));
++  Wanted.Output.ADR = Best;
++  SetDevicePathEndNode (&Wanted.End);
++
++  gBS->DisconnectController (Card, NULL, NULL);
++  Status = gBS->ConnectController (Card, NULL, &Wanted.Output.Header, FALSE);
++  DEBUG ((DEBUG_INFO, "Screen: %08x instead of %08x: %r\n", Best, Lit, Status));
++  if (!LookAtOutputs (CardPath, &Lit, &Best)) {
++    DEBUG ((DEBUG_INFO, "Screen: no picture there, back to %08x\n", Lit));
++    gBS->DisconnectController (Card, NULL, NULL);
++    gBS->ConnectController (Card, NULL, NULL, FALSE);
++    LookAtOutputs (CardPath, &Lit, &Best);
++  }
++}
++
+ /**
+   Return the GOP device path in the platform.
+ 
+@@ -354,6 +531,7 @@ DetectAndPreparePlatformPciDevicePath (
+     // Add them to ConOut.
+     //
+     DEBUG ((DEBUG_INFO, "Found PCI Display device\n"));
++    UseLargestScreen (Handle);
+     EfiBootManagerConnectVideoController (Handle);
+     return EFI_SUCCESS;
+   }
 diff --git a/UefiPayloadPkg/UefiPayloadEntry/UefiPayloadEntry.c b/UefiPayloadPkg/UefiPayloadEntry/UefiPayloadEntry.c
 index 1a46d67..cc52770 100644
 --- a/UefiPayloadPkg/UefiPayloadEntry/UefiPayloadEntry.c
@@ -876,24 +1380,34 @@ index af3e8bb..80b9a30 100644
    #
    # SMBIOS Support
 diff --git a/UefiPayloadPkg/UefiPayloadPkg.fdf b/UefiPayloadPkg/UefiPayloadPkg.fdf
-index 0fb8c98..959fbc3 100644
+index 0fb8c98..9f7ccc7 100644
 --- a/UefiPayloadPkg/UefiPayloadPkg.fdf
 +++ b/UefiPayloadPkg/UefiPayloadPkg.fdf
-@@ -334,7 +334,8 @@ INF  MdeModulePkg/Universal/MemoryTest/NullMemoryTestDxe/NullMemoryTestDxe.inf
+@@ -332,23 +332,24 @@ INF  MdeModulePkg/Universal/MemoryTest/GenericMemoryTestDxe/GenericMemoryTestDxe
+ INF  MdeModulePkg/Universal/MemoryTest/NullMemoryTestDxe/NullMemoryTestDxe.inf
+ !endif
  INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
- INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
+-INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
++# not needed to start GRUB: INF MdeModulePkg/Universal/SetupBrowserDxe/SetupBrowserDxe.inf
  !if $(VARIABLE_SUPPORT) == "EMU" || $(VARIABLE_SUPPORT) == "SMMSTORE" || $(VARIABLE_SUPPORT) == "SPI"
 -INF UefiPayloadPkg/UserAuthPkg/UserAuthenticationDxe/UserAuthenticationDxe.inf
 +# No setup password: it brings in all of OpenSSL and the payload has to fit in 700 KiB.
 +# INF UefiPayloadPkg/UserAuthPkg/UserAuthenticationDxe/UserAuthenticationDxe.inf
  !if $(BOOTSPLASH_IMAGE)
- INF UefiPayloadPkg/BootSplashConfigDxe/BootSplashConfigDxe.inf
+-INF UefiPayloadPkg/BootSplashConfigDxe/BootSplashConfigDxe.inf
++# not needed to start GRUB: INF UefiPayloadPkg/BootSplashConfigDxe/BootSplashConfigDxe.inf
  !endif
-@@ -346,9 +347,9 @@ INF LvglPkg/LvglSetupDxe/LvglSetupDxe.inf
- INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
  !endif
- INF MdeModulePkg/Universal/TimeDateSettingsDxe/TimeDateSettingsDxe.inf
+ !if $(LVGL_ENABLE) == TRUE
+ INF LvglPkg/LvglDisplayEngineDxe/LvglDisplayEngineDxe.inf
+ INF LvglPkg/LvglSetupDxe/LvglSetupDxe.inf
+ !else
+-INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
++# not needed to start GRUB: INF MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
+ !endif
+-INF MdeModulePkg/Universal/TimeDateSettingsDxe/TimeDateSettingsDxe.inf
 -INF MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
++# not needed to start GRUB: INF MdeModulePkg/Universal/TimeDateSettingsDxe/TimeDateSettingsDxe.inf
 +# not on this board: INF MdeModulePkg/Universal/EbcDxe/EbcDxe.inf
  INF UefiPayloadPkg/BlSupportDxe/BlSupportDxe.inf
 -INF UefiPayloadPkg/EcAcpiBatteryStatusDxe/EcAcpiBatteryStatusDxe.inf
@@ -901,6 +1415,17 @@ index 0fb8c98..959fbc3 100644
  
  INF MdeModulePkg/Universal/SmbiosDxe/SmbiosDxe.inf
  !if $(BOOTSPLASH_IMAGE)
+@@ -409,8 +410,8 @@ INF MdeModulePkg/Bus/Pci/SataControllerDxe/SataControllerDxe.inf
+ INF MdeModulePkg/Bus/Ata/AtaBusDxe/AtaBusDxe.inf
+ !endif
+ INF MdeModulePkg/Bus/Ata/AtaAtapiPassThru/AtaAtapiPassThru.inf
+-INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
+-INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
++# not needed to start GRUB: INF MdeModulePkg/Bus/Scsi/ScsiBusDxe/ScsiBusDxe.inf
++# not needed to start GRUB: INF MdeModulePkg/Bus/Scsi/ScsiDiskDxe/ScsiDiskDxe.inf
+ !if $(UFS_ENABLE) == TRUE
+ INF MdeModulePkg/Bus/Pci/UfsPciHcDxe/UfsPciHcDxe.inf
+ INF MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruDxe.inf
 @@ -433,10 +434,10 @@ INF  RuleOverride=BINARY USE = IA32 FSDrivers/ext2.inf
  INF  RuleOverride=BINARY USE = IA32 FSDrivers/ntfs.inf
  INF  RuleOverride=BINARY USE = IA32 FSDrivers/ext4.inf
@@ -927,3 +1452,25 @@ index 0fb8c98..959fbc3 100644
  INF MdeModulePkg/Bus/Pci/XhciDxe/XhciDxe.inf
  INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+@@ -473,7 +474,7 @@ INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
+ !if $(LVGL_ENABLE) == TRUE
+ INF MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointerDxe.inf
+ !else
+-INF MdeModulePkg/Bus/Usb/UsbMouseDxe/UsbMouseDxe.inf
++# not needed to start GRUB: INF MdeModulePkg/Bus/Usb/UsbMouseDxe/UsbMouseDxe.inf
+ !endif
+ 
+ #
+@@ -487,9 +488,9 @@ INF  MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResour
+ 
+ !if $(UNIVERSAL_PAYLOAD) == FALSE
+ INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+-INF UefiPayloadPkg/CfrSetupMenuDxe/CfrSetupMenuDxe.inf
+-INF RuleOverride = UI MdeModulePkg/Application/UiApp/UiApp.inf
+-INF MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
++# not needed to start GRUB: INF UefiPayloadPkg/CfrSetupMenuDxe/CfrSetupMenuDxe.inf
++# not needed to start GRUB: INF RuleOverride = UI MdeModulePkg/Application/UiApp/UiApp.inf
++# not needed to start GRUB: INF MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenuApp.inf
+ #
+ # UEFI network modules
+ #

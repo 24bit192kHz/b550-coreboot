@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /* Runs the real flash_log.c against a model of the 32 MiB chip: NOR AND-programming, page
    wrap, WEL/WIP, 70-byte controller FIFO. Any other opcode is an error. */
 #include <assert.h>
@@ -8,7 +9,7 @@
 #include <fmap.h>
 #include <console/flash.h>
 #define CHIP (32u<<20)
-/* default: bring-up image; -DDUAL: fixed area in the lower bank, the settings of configs/dual.config */
+/* -DDUAL: the area of the dual image in the lower half of the chip */
 #ifdef DUAL
 #define LOG 0xa10000u
 #define LOGSZ 0x80000u
@@ -33,6 +34,7 @@ int spi_xfer_vector(const struct spi_slave*s,struct spi_op*o,size_t n){
 		wip=3;programs++;return 0;
 	default:fprintf(stderr,"forbidden opcode %02x\n",t[0]);abort();}
 }
+void count_unlogged_line(void){}
 static void put(const char*s){while(*s)flashconsole_tx_byte(*s++);}
 static void outside(void){assert(!memcmp(chip,orig,LOG)&&!memcmp(chip+LOG+LOGSZ,orig+LOG+LOGSZ,CHIP-LOG-LOGSZ));}
 int main(int c,char**v){

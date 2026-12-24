@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Test tools/write_test.sh and tools/bin/flashrom-testblock without hardware. The test-block build
 # carries an emulated MX25U25643G (same commands, same filter as on the real controller); a copy of
 # the backup stands in for the BIOS chip. The real chip is never opened here.
@@ -78,7 +79,7 @@ a=bytearray(open(sys.argv[1],'rb').read()); a[0xc01000:0xc02000]=b'\x00'*4096; o
 PY
 out=$("$TB" -p "$(dummy "")" -c MX25U25643G -l "$T/next.layout" -i test -N -w "$T/next.rom" 2>&1); [ $? != 0 ] && grep -q "TEST-BLOCK BUILD: refused" <<< "$out" && ok "the build refuses the block next door" || no "block next door"
 same "after that"
-out=$("$TB" -p "$(dummy "")" -c MX25U25643G -w out/b550-probe-32M.rom 2>&1); [ $? != 0 ] && grep -q "TEST-BLOCK BUILD: refused" <<< "$out" && ok "the build refuses a whole-image write" || no "whole-image write"
+out=$("$TB" -p "$(dummy "")" -c MX25U25643G -w out/b550-dual-32M.rom 2>&1); [ $? != 0 ] && grep -q "TEST-BLOCK BUILD: refused" <<< "$out" && ok "the build refuses a whole-image write" || no "whole-image write"
 same "after that"
 out=$("$TB" -p "$(dummy "")" -c MX25U25643G -E 2>&1); [ $? != 0 ] && ok "the build refuses a chip erase" || no "chip erase"
 same "after that"

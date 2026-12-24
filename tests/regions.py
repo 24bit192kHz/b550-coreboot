@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """regions.py a.rom b.rom: list the 4 KiB-aligned ranges that differ, with byte counts"""
 import sys
 a, b = (open(p, 'rb').read() for p in sys.argv[1:3]); print(len(a), len(b)); S = 4096

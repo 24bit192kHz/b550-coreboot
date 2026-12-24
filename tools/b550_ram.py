@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Show the memory settings (XMP) AMD's ABL will use, from a 32 MiB image or chip read. Read only.
 
   b550_ram.py IMAGE           decode the settings block (APCB) in the image

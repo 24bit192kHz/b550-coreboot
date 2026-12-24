@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """apcb.py rom...: list APCB entry 0x60 types and v3 tokens; with two ROMs, show token differences"""
 import struct, sys
 OFF = 0x16d6000

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Would Gigabyte's Q-Flash still work on a chip with this image?
 
 Repeats what F20c's QFlashHandler does before it offers an update (FUN_0000168c): it walks both

@@ -1,114 +1,82 @@
 # b550-coreboot
 
-coreboot for the Gigabyte B550 AORUS ELITE V2 (rev 1.0/1.1) with a Ryzen 9 5950X.
+Guides, build script, flash tools, emulator and tests for running [coreboot](https://www.coreboot.org) on the
+**Gigabyte B550 AORUS ELITE V2** (rev 1.0 and 1.1) with a **Ryzen 9 5950X**, and for bringing it to similar AM4 boards.
 
-It is installed next to the stock BIOS, not over it. A command in Linux starts coreboot once, or keeps it over
-clean restarts (`tools/keep_coreboot.sh`). The reset button always starts the stock BIOS.
-So a bad build costs a reset, not a chip.
+The coreboot code itself is in the fork [24bit192kHz/coreboot](https://github.com/24bit192kHz/coreboot).
 
-## Overview (2026-12-24)
+## Start here
 
-| | Stock F20c | coreboot |
-|---|---|---|
-| Reset to the Linux kernel | 8.3 s | **1.8 s** |
-| Power on to the Linux kernel | not measured | 2.2 to 3.8 s, see [findings](docs/findings.md#start-from-power-off) |
-| Reset to the desktop | 13.0 s | **6.6 s** (slim kernel), about 7 s (the distribution's kernel) |
-| Drives, network, USB, sound, RAM 3200, boost, fans, sensors | work | the same |
-| PCIe speeds, 16 GB BAR of the graphics card | full | the same |
-| Restart, power off, cold start | work | work |
-
-It passed all 54 checks of `tools/score.py` against the stock BIOS in ten starts in a row, two of them from power off (2026-12-24),
-and is the daily BIOS of this PC since then. No special kernel is needed: the ten starts ran a slimmed one, daily use is on CachyOS's normal kernel.
-
-## Roadmap
-
-| Step | State |
+| You have | Read |
 |---|---|
-| New, small port in the style of coreboot's AMD boards, no replayed vendor tables ([patches/new-port](patches/new-port)) | done, daily use |
-| 46 patches of at most 300 lines, each builds and is [explained in plain words](docs/patches.md) | done, waits for the owner's review |
-| Pages for coreboot's own `Documentation/`: processor, chipset, fan controller, board | done, part of the patches |
-| AMD firmware from Gigabyte's official file at build time ([docs/blobs.md](docs/blobs.md)) | builds, compared offline, **never started** |
-| Base of the patches | checked 2026-12-24: the 15 newer changes in coreboot touch none of the files; the six open patches it needs (98211 to 98216) are unchanged |
-| Settings from Linux that a hard reset drops | designed, not written |
-| Up to 2 s less after power off | cause known, needs a measuring start first |
-| CPU and graphics card tuning | later |
+| this exact board | **[docs/this-board.md](docs/this-board.md)**: build, install, first start, daily use, recovery |
+| another AM4 board with a Ryzen 5000 | **[docs/similar-board.md](docs/similar-board.md)**: what you can reuse, what to change, where to get each value |
 
-The new port replaces the first one (25,200 lines), which `build.sh` still builds.
+## How it is installed
 
-**Not possible or not worth it:** S3 sleep, much less than 1.8 s to the kernel, a firmware picture without the graphics card's own driver.
+The vendor BIOS stays in the flash and stays the default. A small switch in it can start coreboot from a free area instead, for one start at a time.
+After a start that fails, the reset button leads back to the vendor BIOS.
 
-Not done: TPM, Secure Boot. Not tried: Windows, other CPUs.
+You can still break your board: installing the switch rewrites the image that the processor boots. **Have an external programmer
+with a 1.8 V adapter and a WSON-8 probe.** There is no warranty of any kind.
 
-Other CPUs start without the power management part, which checks for a 5950X (B2).
-They stay at a low clock. See [docs/porting.md](docs/porting.md).
+## Status
 
-## Before you start
-
-Read [docs/install.md](docs/install.md) to the end first. In short:
-
-- Board rev 1.0 or 1.1 with a 32 MiB chip and BIOS F20c. Rev 1.2 and later have a 16 MiB
-  chip: nothing here fits them.
-- Have a way back that does not need the PC: an external programmer **with a 1.8 V adapter
-  and a WSON8 probe**, or at least Gigabyte's Q-Flash Plus stick.
-- Keep the backup of your chip on another computer.
-- Do not run stock `flashrom -p internal` on this board, not even to read.
-
-You can break your board. There is no warranty of any kind.
-
-## Quick start
-
-```sh
-./setup.sh                      # sources at the tested versions, patches, tools
-# put your chip backup and Gigabyte's F20c file in place: docs/build.md
-./build.sh bringup              # builds SeaBIOS, needed once
-./build.sh dual                 # careful version: slow links, less to go wrong
-tests/round.sh a build/round    # emulator and checks
-
-sudo tools/b550_flash.py install --plan     # shows the steps, writes nothing
-sudo tools/b550_flash.py install
-sudo tools/start_once.sh                    # restart into coreboot, once
-```
-
-## Files
-
-| Path | Content |
+| | |
 |---|---|
-| `patches/` | the port: changes to coreboot, edk2 and one fix for upstream |
-| `hook/` | 706 bytes in the stock BIOS that choose which firmware starts |
-| `tools/` | flash and boot tools, chip map, score |
-| `emu/` | emulator that runs a whole start of coreboot with this board's register values |
-| `tests/` | offline tests |
-| `configs/` | coreboot configurations |
-| `baseline/` | register values of the running stock system |
+| Tested | Ryzen 9 5950X, four 16 GiB DDR4-3200 modules, RTX 3080 Ti, Linux. All cores with boost, PCIe Gen4, chipset at Gen3, Resizable BAR, NVMe, SATA, USB, network, sound, fan control, restart, power off, start from power off |
+| Payloads | GRUB (no picture before Linux has its graphics driver), UEFI from edk2 (picture and menu) |
+| Not tested | other Ryzen 5000 desktop processors, Windows, PS/2, TPM header |
+| Built, never started | a complete image without the vendor BIOS (`./build.sh full`) |
+| Not supported | S3 sleep, Secure Boot, Ryzen 3000, processors with graphics, board rev 1.2 and later (16 MiB flash) |
+
+RAM training is done by AMD's firmware on the security processor, as on every Ryzen board. coreboot cannot replace that part.
+[docs/blobs.md](docs/blobs.md) lists each closed file.
+
+## Reference
 
 | Page | Content |
 |---|---|
-| [docs/build.md](docs/build.md) | what to fetch and how to build |
-| [docs/install.md](docs/install.md) | install, first start, recovery |
-| [docs/how-it-works.md](docs/how-it-works.md) | chip layout, boot switch, safety nets |
-| [docs/findings.md](docs/findings.md) | what this board needs, and every bug with its cause |
-| [docs/porting.md](docs/porting.md) | how to do the same for a similar board |
-| [docs/testing.md](docs/testing.md) | emulator, test starts, score |
-| [docs/goals.md](docs/goals.md) | what others reached on AMD, what is left here |
+| [hardware.md](docs/hardware.md) | chips, lanes, GPIOs, buses, flash layout |
+| [how-it-works.md](docs/how-it-works.md) | boot switch, boot modes, safety nets, CMOS bytes |
+| [findings.md](docs/findings.md) | every fault that came up, with cause and fix |
+| [debugging.md](docs/debugging.md) | finding a fault without a serial port |
+| [testing.md](docs/testing.md) | emulator, tests, comparison with the vendor BIOS |
+| [blobs.md](docs/blobs.md) | the closed firmware parts |
+| [patches.md](docs/patches.md) | the 46 patches of the port, one line each |
+| [related-work.md](docs/related-work.md) | other AMD desktop ports, open problems, sources |
 
-## What is not here
+The processor, the chipset, the fan chip and the board are documented in the fork, in coreboot's own
+[Documentation](https://github.com/24bit192kHz/coreboot/tree/board/Documentation) folder: `soc/amd/vermeer.md`, `drivers/promontory19.md`,
+`superio/ite/it8688e.md`, `mainboard/gigabyte/b550_aorus_elite_v2.md`.
 
-No vendor code, no BIOS files, no chip dumps. You take them from your own board and from
-Gigabyte. An image you build contains your board's serial numbers and MAC address:
-do not share it.
+## Folders
 
-## Thanks
+| Folder | Content |
+|---|---|
+| `tools/` | flash and boot tools, readers for BIOS files, comparison with the vendor BIOS |
+| `hook/` | the switch in the vendor BIOS |
+| `emu/` | emulator that runs a whole start of coreboot with register values of this board |
+| `tests/` | offline tests |
+| `configs/`, `patches/` | coreboot options, patches for GRUB and edk2 |
+| `baseline/` | register values of the running vendor BIOS, for the emulator |
 
-- [Knogle/coreboot](https://github.com/Knogle/coreboot) (Fabian Druschke): the Vermeer port
-  for the MSI MS-7C02 this is based on
-- [Scada04/coreboot-msi-ms7b86](https://gitlab.com/Scada04/coreboot-msi-ms7b86): CPU power
-  management and the SeaBIOS patch
-- [MrChromebox/edk2](https://github.com/mrchromebox/edk2): the UEFI payload
-- coreboot, flashrom, SeaBIOS, edk2, Unicorn
+There is no vendor code, BIOS file or flash dump here. You take them from your own board and from Gigabyte's website.
+**Do not share an image you built with `./build.sh dual`:** it contains the serial numbers of your board.
 
-Much of the code and the reverse engineering was done with Claude Code.
+The first version of this port, before the code was rewritten for coreboot, is under the tag `first-port`.
+
+## Credits
+
+- Aleksandre Todadze: coreboot for Vermeer (changes 98211 to 98216) and [coreboot-msi-ms7b86](https://gitlab.com/Scada04/coreboot-msi-ms7b86).
+  Fabian Druschke: [Knogle/coreboot](https://github.com/Knogle/coreboot). The first version of this port started from that tree.
+- Michał Kopeć and Michał Żygowski (3mdeb): `amdfwtool` for Vermeer and Promontory. Arthur Heymans: `CUSTOM_AP_START`.
+- GRUB drivers: Patrick Rudolph and Sven Anderson (xHCI), Mate Kukri (NVMe), collected by Leah Rowe for [Libreboot](https://libreboot.org).
+- [MrChromebox/edk2](https://github.com/mrchromebox/edk2), coreboot, flashrom, Unicorn, illumos, openSIL.
+
+Much of the code and of the reverse engineering was done with Claude Code.
 
 ## Licence
 
-GPL-2.0-only, see `LICENSE`. Exceptions follow the project they patch: `patches/edk2-b550.patch`
-is BSD-2-Clause-Patent, the flashrom patches are GPL-2.0-or-later, the zlib patch has the zlib licence.
+GPL-2.0-only, see `LICENSE`. Patches follow the project they change: `grub-b550.patch` GPL-3.0-or-later, `edk2-b550.patch`
+BSD-2-Clause-Patent, the flashrom patches GPL-2.0-or-later, the zlib patch the zlib licence.

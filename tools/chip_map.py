@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Map of the whole BIOS chip: every byte gets an owner, a purpose, and how readable it is.
 
   chip_map.py ROM REPORT [--tsv FILE]    REPORT = UEFIExtract report of the same ROM ("UEFIExtract ROM report")

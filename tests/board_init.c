@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /* The whole "operating system" behind the kernel in tests/board_linux.sh: report, then switch off. */
 #define _GNU_SOURCE
 #include <dirent.h>

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Test tools/b550_boot.py on a CMOS file, and let the boot switch in the final image (in the emulator) act on
 what it wrote. The CMOS of this machine is not touched."""
 import os, pathlib, re, shutil, subprocess, sys, tempfile
@@ -19,12 +20,12 @@ def emu(secs='0.01'):
     return r.stdout + r.stderr
 try:
     zero(); t('nothing armed', tool('status')[1].count('stock') == 1 and b() == '00' * 6)
-    for a, want in ((['check'], '5c01fe030000'), (['once'], '5c02fd030000'), (['once', 'seabios'], '5c02fd030053'), (['always'], '5c03fc030000'), (['stock-first'], '5c04fb030000')):
+    for a, want in ((['check'], '5c01fe030000'), (['once'], '5c02fd030000'), (['once', 'uefi'], '5c02fd030055'), (['once', 'menu'], '5c02fd03004d'), (['always'], '5c03fc030000'), (['stock-first'], '5c04fb030000')):
         r = tool(*a); t(' '.join(a), r[0] == 0 and b() == want, b() + r[1])
     r = tool('once', 'groups=2d'); t('once groups=2d', r[0] == 0 and b() == '5c02fd030047' and F.read_bytes()[0xef] == 0x2d and 'groups 2d' in r[1], b() + r[1])
     r = tool('once', 'groups=0'); t('once groups=0', r[0] == 0 and b() == '5c02fd030047' and F.read_bytes()[0xef] == 0, b() + r[1])
     r = tool('stock-first'); t('groups gone after the next command', b() == '5c04fb030000' and F.read_bytes()[0xef] == 0, b())
-    for a in (['always', 'seabios'], ['always', 'groups=1'], ['once', 'groups=100'], ['once', 'groups='], ['once', 'groups=1', 'seabios'], ['check', 'x'], [], ['on']): t('refused: ' + ' '.join(a), tool(*a)[0] == 1 and b() == '5c04fb030000')
+    for a in (['always', 'uefi'], ['once', 'grub'], ['always', 'menu'], ['always', 'groups=1'], ['once', 'groups=100'], ['once', 'groups='], ['once', 'groups=1', 'uefi'], ['check', 'x'], [], ['on']): t('refused: ' + ' '.join(a), tool(*a)[0] == 1 and b() == '5c04fb030000')
     r = tool('off'); t('off', r[0] == 0 and b()[:8] == '00' * 4 and 'next start:    stock' in r[1], r[1])
     zero(); r = tool('mark'); k = b(); t('mark arms nothing', r[0] == 0 and k == '31960fc35aa7' and 'stock' in tool('status')[1])
     t('markcheck: kept', tool('markcheck')[0] == 0 and b() == '00' * 6)

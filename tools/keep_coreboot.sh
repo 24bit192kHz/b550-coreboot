@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Keep coreboot over clean restarts. Run as root on the board.
 #   keep_coreboot.sh on       from coreboot, a clean restart or power off is followed by coreboot again
 #   keep_coreboot.sh stock    stock BIOS next time, and until coreboot is started again
@@ -28,5 +29,5 @@ EOF
 stock) touch $flag; python3 -I "$here/b550_boot.py" off; echo "the next start is the stock BIOS" ;;
 off) rm -f $hook $flag $lib/b550_boot.py; [ ! -d $lib ] || rmdir $lib; echo "off" ;;
 status) if [ -e $hook ]; then echo "on"; else echo "off"; fi; if [ -e $flag ]; then echo "but the next start is the stock BIOS"; fi ;;
-*) sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 1 ;;
+*) sed -n '3,10s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

@@ -79,6 +79,7 @@ static u64 barbase(struct dev *d, int i)
 	return b;
 }
 static u32 smnidx[2];
+static u32 cpc[NCPU][4];	/* what the SMU knows of each thread: highest, nominal, nonlinear, lowest */
 static u64 pcc; static int npcc[2];		/* shared memory of the CPPC mailbox, if coreboot opened it; commands: read, write */
 static u64 cfg_rd(int b, int dv, int f, int o, int n)
 {
@@ -323,7 +324,11 @@ static void mmio(u64 a, u8 *p, int n, int w)
 		return;
 	}
 	if (pcc && a >= 0xfd000000 && a < 0xfd100000) {			/* window of the SMU */
-		if (w && a == 0xfd010540 && v & 1) { u8 *m = ram + pcc; npcc[m[4] & 1]++; m[6] = 1; m[7] = 0; }
+		if (w && a == 0xfd010540 && v & 1) {
+			u8 *m = ram + pcc; const int write = m[4] & 1; npcc[write]++;
+			for (int t = 0; !write && t < NCPU; t++) memcpy(m + 8 + 0x100 * t, cpc[t], sizeof(cpc[t]));
+			m[6] = 1; m[7] = 0;
+		}
 		else if (a != 0xfd010540) note("SMU window %s %llx/%d %llx", w ? "write" : "read", (unsigned long long)a, n, (unsigned long long)v);
 		return;
 	}
@@ -425,6 +430,7 @@ int main(int argc, char **argv)
 		else if (sscanf(l, "mm %x %x", &a, &b) == 2) fch[a & 0xfffff] = b;
 		else if (sscanf(l, "pm %x %x", &a, &b) == 2) irqs[a & 255] = b;
 		else if (sscanf(l, "pcc %x", &a) == 1 && a < TOM - 0x10000) pcc = a;
+		else if (sscanf(l, "cpc %u", &a) == 1 && a < NCPU) sscanf(l, "cpc %*u %u %u %u %u", &cpc[a][0], &cpc[a][1], &cpc[a][2], &cpc[a][3]);
 		else if (sscanf(l, "pci %x %x %x %u", &a, &b, &c, &e) == 4) { d = &devs[ndev++]; d->bus = a; d->dv = b; d->fn = c; d->bridge = e; char *h = strrchr(l, ' ') + 1; for (int i = 0; i < 4096; i++) { unsigned v; sscanf(h + 2 * i, "%2x", &v); d->c[i] = v; } }
 		else if (sscanf(l, "bar %x %llx %x", &a, &x, &b) == 3) { d->bar[(a - 0x10) / 4].size = x; d->bar[(a - 0x10) / 4].fl = b; }
 	}

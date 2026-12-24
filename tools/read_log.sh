@@ -1,16 +1,15 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Read only the coreboot log area of the BIOS chip with an external programmer and print it.
 # The area is 512 KiB of the 32 MiB chip, so a hand-held pogo probe has to sit still for seconds
 # instead of minutes. Reads twice and compares. It never writes or erases.
 #
 #   tools/read_log.sh                                              CH341A + 1.8 V adapter (default)
-#   tools/read_log.sh --bringup ...                                the log of the older bring-up image (another place)
 #   tools/read_log.sh linux_spi:dev=/dev/spidev0.0,spispeed=4000   Raspberry Pi
 #
 # The PC must be off at the wall. Each read is kept (dumps/logs/ here, logs/ in the recovery kit).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); first=0xa10; count=128
-if [ "${1:-}" = --bringup ]; then first=0x1a41; count=127; shift; fi
 prog=${1:-ch341a_spi}; FLASHROM=${FLASHROM:-flashrom}
 # in the project the reads go to dumps/logs, in the recovery kit (all files in one folder) to logs/ beside this script
 if [ -d "$here/../dumps" ]; then out=$(cd "$here/.." && pwd)/dumps/logs; else out=$here/logs; fi; out=${B550_LOG_DIR:-$out}

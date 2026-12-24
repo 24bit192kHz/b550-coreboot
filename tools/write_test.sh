@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Prove that the BIOS chip can be erased and written from the running system, without touching
 # anything the firmware uses. It writes a pattern into ONE empty 4 KiB block at 0xc00000 (the middle
 # of 4.3 MiB that is empty in the backup, the official file and both test images), checks it, erases
@@ -26,7 +27,7 @@ if [ -z "${B550_RO:-}${B550_TB:-}" ]; then (cd "$here/bin" && sha256sum -c --qui
 [ -x "$RO" ] && [ -x "$TB" ] || die "the two flashrom builds are missing in tools/bin"
 bak=$top/dumps/factory-F20c-live.rom; [ -f "$bak" ] || die "no backup in dumps/"
 stamp=$(date +%Y%m%d-%H%M%S); d=${B550_WT_DIR:-$top/dumps/writetest-$stamp}; mkdir -p "$d"; chmod 700 "$d"
-exec 9> "$top/dumps/.write_test.lock"; flock -n 9 || die "another run is active"
+exec 9> "$top/dumps/.write_test.lock"; [ "$(id -u)" != 0 ] || chown --reference="$top" "$top/dumps/.write_test.lock" "$d"; flock -n 9 || die "another run is active"
 pgrep -x "flashrom|flashrom-readon|flashrom-testbl|flashprog" > /dev/null && die "another flashrom is running"
 trap '' HUP PIPE
 log=$d/log.txt; : > "$log"; chmod 600 "$log"

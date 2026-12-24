@@ -1,7 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Arm coreboot for one start and restart with a plain PCI reset. Run as root under the stock BIOS.
-#   start_once.sh [seabios | groups=HEX]
-# The stock reset code would tell the board's start watch to expect a stock start, see docs/findings.md.
+#   start_once.sh [uefi | menu]
+# The stock reset code would tell the board's start watch to expect a stock start, see docs/hardware.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$(id -u)" = 0 ] || { echo "run this as root"; exit 1; }

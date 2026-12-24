@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Does anything in the stock boot image keep a checksum over the bytes the switch changes?
 Walks every firmware volume and file (FFS) in the unpacked image, stock and with the switch."""
 import struct, sys, pathlib

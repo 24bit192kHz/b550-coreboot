@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Put coreboot next to the stock BIOS in the BIOS chip of the running B550 AORUS ELITE V2, or take it out again.
 
   b550_flash.py status       read the chip twice and say what is in it. Writes nothing.
@@ -6,7 +7,7 @@
   b550_flash.py update       only coreboot's own area (needs an installed switch)
   b550_flash.py uninstall    back to the factory content, byte for byte, in every block this project uses
   b550_flash.py log          read only coreboot's log area and print it. Writes nothing.
-  b550_flash.py clear-log    erase coreboot's log area (it holds about three starts)
+  b550_flash.py clear-log    erase coreboot's log area (it holds several starts)
 
 Options: --plan   show the steps and stop, writes nothing
          --rescue go on although the boot image in the chip is not a known one (after a failed write)

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /* Unit test of tools/b550_fence.h, the filter built into tools/bin/flashrom-testblock. */
 #include <stdio.h>
 #include <string.h>

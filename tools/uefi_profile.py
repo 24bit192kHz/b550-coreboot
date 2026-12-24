@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Name the UEFI drivers in a profile written by emu.py --profile: finds every loaded driver in the
 saved memory by its code bytes and prints who waited, second by second.  uefi_profile.py PROFILE"""
 import collections, pathlib, pickle, struct, sys

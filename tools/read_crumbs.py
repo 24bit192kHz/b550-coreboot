@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Decode the coreboot breadcrumbs in CMOS bank 1 (bytes e0-ff).
 
   read_crumbs.py          read them from this machine. Needs root. Touches only the two CMOS

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""List the AMD EFS / PSP / BIOS directories of a 32 MiB AM4 image, per 16 MiB bank."""
+# SPDX-License-Identifier: GPL-2.0-only
+"""List the AMD EFS / PSP / BIOS directories of an AM4 image of 16 or 32 MiB, per 16 MiB bank. The file must start with the flash content."""
 import struct, sys
 rom = open(sys.argv[1], 'rb').read()
 BANK = 1 << 24
@@ -35,7 +36,7 @@ def show(o, b, ind=0):
     else: print(f'{p}{o:#09x} no directory ({c!r})')
 for b in (0, BANK):
     e = b + 0x20000
-    if u32(e) != 0x55aa55aa: continue
+    if e + 0x50 > len(rom) or u32(e) != 0x55aa55aa: continue
     print(f'=== EFS {e:#x}'); print('  ' + ' '.join(f'{i*4:02x}:{u32(e+i*4):08x}' for i in range(20)))
     for f in (0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28):
         o = off(u32(e + f), b)

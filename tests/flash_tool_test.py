@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Test tools/b550_flash.py on flashrom's emulated MX25U25643G. The real chip is never opened.
 
 Install, update and uninstall, each also cut off by a "power failure" in the middle of chosen erase and
@@ -112,14 +113,15 @@ def plain():
         t('the real chip needs root', x.returncode == 2 and 'as root' in x.stderr, x.stderr)
     b.done(); return res
 
-def swap():		# the careful image in the chip, then the fast one over it, and back: only coreboot's area may change
-    res = []; imgs = [P/'out/b550-dual-32M.rom', P/'out/fast/b550-dual-32M.rom']; cb = str(P/'tools/bin/flashrom-cb')
-    if not all(i.exists() for i in imgs): return res
-    a, f = (i.read_bytes() for i in imgs); start = drifted(a, 7); b = Box('swap', start)
+def swap():		# one image in the chip, then another build over it, and back: only coreboot's area may change
+    res = []; cb = str(P/'tools/bin/flashrom-cb'); a = DUAL; start = drifted(a, 7); b = Box('swap', start)
+    f = bytearray(a); free = next(o for o in range(0x1ff0000, 0x1f20000, -K) if set(a[o:o + 8 * K]) == {255}); f[free:free + 8 * K] = b'\x5a' * (8 * K); f = bytes(f)
+    imgs = [b.d/'one.rom', b.d/'two.rom']; [i.write_bytes(x) for i, x in zip(imgs, (a, f))]
+    (b.d/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(x).hexdigest()}  {i.name}\n' for i, x in zip(imgs, (a, f))))
     def t(n, ok): res.append((n, bool(ok), b.out))
-    t('careful and fast image differ only in coreboot', a[:0x1f10000] == f[:0x1f10000] and a != f)
-    t('update careful -> fast', b.run('update', B550_DUAL=str(imgs[1]), B550_RW=cb) == 0 and b.get() == with_ours(start, f))
-    t('update fast -> careful', b.run('update', B550_DUAL=str(imgs[0]), B550_RW=cb) == 0 and b.get() == start)
+    t('the two images differ only in coreboot', a[:0x1f10000] == f[:0x1f10000] and a != f)
+    t('update to the other image', b.run('update', B550_DUAL=str(imgs[1]), B550_RW=cb) == 0 and b.get() == with_ours(start, f))
+    t('update back', b.run('update', B550_DUAL=str(imgs[0]), B550_RW=cb) == 0 and b.get() == start)
     for step in (1, 2, 3):
         for at in (1, 40, 900):
             b.put(start); b.run('update', cut=(step, at), B550_DUAL=str(imgs[1]))

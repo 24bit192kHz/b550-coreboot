@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Does Linux under coreboot do everything it does under the stock BIOS? Run as root on the board.
 
   score.py run OUT.json [--net HOST:PORT]        measure this start (about 1 minute; drives are only read)

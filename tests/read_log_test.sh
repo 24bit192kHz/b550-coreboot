@@ -1,7 +1,8 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Test tools/read_log.sh without hardware: flashrom's emulated 32 MiB chip (a file) holds a known log.
 cd "$(dirname "$0")/.." || exit 1
-top=$PWD; T=$(mktemp -d "$top/build/readlogtest.XXXXXX"); bad=0	# own folder: careful and fast run side by side
+top=$PWD; T=$(mktemp -d "$top/build/readlogtest.XXXXXX"); bad=0
 one() { # image, first byte of the log, byte after it, size, options
 echo "== $1"; mkdir -p "$T/logs"; img=$1; lo=$2; hi=$3; size=$4; opt=$5
 chip=$T/chip.bin; install -m 600 "$img" "$chip"
@@ -25,6 +26,5 @@ out=$(FLASHROM=$T/flaky B550_LOG_DIR=$T/logs tools/read_log.sh $opt "$dummy" 2>&
 check "nothing kept from the bad read" "$(ls "$T/logs" | wc -l)" "$n"
 out=$(FLASHROM=/bin/false B550_LOG_DIR=$T/logs tools/read_log.sh $opt "$dummy" 2>&1); check "failed read is reported" "$?" 2
 rm -rf "$T"; }
-one out/b550-bringup-32M.rom 0x1a41000 0x1ac0000 520192 --bringup
 one "${B550_DUAL:-out/b550-dual-32M.rom}" 0xa10000 0xa90000 524288 ""
 [ $bad = 0 ] && echo "ALL PASS" || { echo "SOME FAILED"; exit 1; }
