@@ -14,7 +14,7 @@ Steps 1 and 2 are the vendor's in both cases. coreboot has no code for RAM train
 
 | Range | Content |
 |---|---|
-| 0x0a10000-0x0a90000 | coreboot's log. Holds about five starts, then coreboot stops writing |
+| 0x0a10000-0x0a90000 | coreboot's log. Holds about nine starts (57 KB each), then coreboot stops writing |
 | 0x1e42000-0x1f0e000 | the stock BIOS image, packed again with the switch in it |
 | 0x1f0e000-0x1f10000 | must stay empty: the stock BIOS stops its search for free space here |
 | 0x1f10000-0x2000000 | coreboot: header, bootblock, UEFI payload, SeaBIOS |

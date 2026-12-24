@@ -11,22 +11,29 @@ So a bad build costs a reset, not a chip.
 | | Stock F20c | coreboot |
 |---|---|---|
 | Reset to the Linux kernel | 8.3 s | **1.8 s** |
-| Reset to the desktop | 13.0 s | **6.6 s** |
+| Power on to the Linux kernel | not measured | 2.2 to 3.8 s, see [findings](docs/findings.md#start-from-power-off) |
+| Reset to the desktop | 13.0 s | **6.6 s** (slim kernel), about 7 s (the distribution's kernel) |
 | Drives, network, USB, sound, RAM 3200, boost, fans, sensors | work | the same |
 | PCIe speeds, 16 GB BAR of the graphics card | full | the same |
-| Restart | works | works |
-| Cold start | works | works |
-| Power off | works | works |
+| Restart, power off, cold start | work | work |
 
-**Done:** a new, small port in the style of coreboot's own AMD boards ([patches/new-port](patches/new-port), no replayed vendor tables), split into 46 patches of at most 300 lines, each [explained in plain words](docs/patches.md).
 It passed all 54 checks of `tools/score.py` against the stock BIOS in ten starts in a row, two of them from power off (2026-12-24),
-and is the daily BIOS of this PC since then. It replaces the first port (25,200 lines), which `build.sh` still builds.
+and is the daily BIOS of this PC since then. No special kernel is needed: the ten starts ran a slimmed one, daily use is on CachyOS's normal kernel.
 
-The AMD firmware can be taken from Gigabyte's official file at build time ([docs/blobs.md](docs/blobs.md)). That image is only compared offline, it has never been started.
+## Roadmap
 
-**Next:** review of the patches by the owner.
+| Step | State |
+|---|---|
+| New, small port in the style of coreboot's AMD boards, no replayed vendor tables ([patches/new-port](patches/new-port)) | done, daily use |
+| 46 patches of at most 300 lines, each builds and is [explained in plain words](docs/patches.md) | done, waits for the owner's review |
+| Pages for coreboot's own `Documentation/`: processor, chipset, fan controller, board | done, part of the patches |
+| AMD firmware from Gigabyte's official file at build time ([docs/blobs.md](docs/blobs.md)) | builds, compared offline, **never started** |
+| Base of the patches | checked 2026-12-24: the 15 newer changes in coreboot touch none of the files; the six open patches it needs (98211 to 98216) are unchanged |
+| Settings from Linux that a hard reset drops | designed, not written |
+| Up to 2 s less after power off | cause known, needs a measuring start first |
+| CPU and graphics card tuning | later |
 
-**Later:** settings from Linux, tuning.
+The new port replaces the first one (25,200 lines), which `build.sh` still builds.
 
 **Not possible or not worth it:** S3 sleep, much less than 1.8 s to the kernel, a firmware picture without the graphics card's own driver.
 

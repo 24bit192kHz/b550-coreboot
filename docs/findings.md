@@ -50,6 +50,19 @@ signal levels. Ports without a device must be switched off before PCI is scanned
 | Sync flood (reset reason 0x08000800) while Linux starts | six writes next to the fabric ports were missing: 05000000 = 0 before, 14714884, 14714c88, 1471508c, 14715490, 14714480 = 0x40 after | add them. Which of the six matters is not known |
 | Resizable BAR stays at 256 MB | `pci_store_rebar_size()` wrote the size into the wrong bits | `patches/upstream-rebar-size.patch` |
 
+## Start from power off
+
+`before_linux` of `tools/score.py` (CPU reset to the start of the kernel) is 1.8 to 1.9 s after a restart, and 2.2, 2.2, 3.2, 3.2 and 3.8 s in five
+starts from power off. The console log accounts for the whole difference, to within 0.02 s. Two waits for the fan chip cause it:
+
+| Wait | After a restart | From power off |
+|---|---|---|
+| fan controller setup (`PNP: 002e.4 init`). By the source: until the chip has the first CPU temperature | 2 ms | 376 to 400 ms |
+| water pump check before the payload starts (`BS_POST_DEVICE`) | 0 ms | 2, 12, 1004, 1005, 1616 ms |
+
+Both are there for safety and stay. Why the first pump speed takes about one second is not known: the chip's measuring period has not been read.
+Starting both measurements in the bootblock might hide the waits. That is not tried. A start that logs the raw counter comes first.
+
 ## Not coreboot's fault
 
 A SATA SSD (Kingston SA400) drops from 415 to 126 MB/s now and then, and a KVM switch's virtual USB drive sometimes

@@ -5,6 +5,13 @@ Source: the active AMD directory of Gigabyte's BIOS F20c (upper 16 MiB, `EFS` at
 
 **Which half is for the 5950X:** many parts exist twice. Subprogram 1 has SMU version 56.78 (`00.38.4e.00`) = Ryzen 5000. Subprogram 0 has SMU 46.73 = Ryzen 3000. So everything marked "sub 0" can go.
 
+**How the build takes them (2026-12-24):** the branch `upstream` builds a complete 16 MiB image. The user gives the path of Gigabyte's file (`VERMEER_VENDOR_BIOS`), `amdfwread --extract`
+saves the parts, `amdfwtool` packs the ones in `src/soc/amd/vermeer/fw.cfg`. Compared with Gigabyte's directories for this CPU: every part we take has the same type, subprogram, instance, flags and content.
+Differences left, each harmless as far as the documents say: the address mode in each entry (1 instead of 0; ignored when the directory itself uses mode 1), an empty 512-byte slot for a vendor signature,
+no list for other CPUs in front, RAM settings padded to 4 KiB, generation marker 0 instead of FFFFFFFE (only its lowest bit counts, 0 in both). **Only built, never started.**
+Also different: there is no entry 63 (space for saved RAM training), so the image cannot keep the training results; AMD's key (00) is also in the second PSP directory, and the RAM settings
+(60 and 68.8) also in the first BIOS directory; and AMD's directory has no microcode entries (66), because coreboot brings the microcode in CBFS.
+
 **Status: chosen by name and by the order of the start, not yet proven by a start.** A set with fewer parts is only built and checked offline. It never goes into the chip without the owner's yes.
 
 ## Needed (about 1.1 MB)
