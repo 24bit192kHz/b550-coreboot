@@ -1,0 +1,641 @@
+From 17919978b47cb70e59131c4bd6ede0c5371d31ef Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 07:47:29 +0300
+Subject: [PATCH 10/21] WIP: chipset firmware driver, chipset link speed,
+ straps of the internal devices
+
+---
+ src/drivers/amd/promontory19/Kconfig          |   7 +
+ src/drivers/amd/promontory19/Makefile.mk      |   3 +
+ src/drivers/amd/promontory19/promontory19.c   | 180 ++++++++++++++++++
+ src/include/device/pci_ids.h                  |   1 +
+ .../gigabyte/b550_aorus_elite_v2/Kconfig      |  11 ++
+ .../gigabyte/b550_aorus_elite_v2/ports.c      |   4 +-
+ .../amd/common/block/include/amdblocks/psp.h  |   6 +
+ src/soc/amd/common/block/psp/Makefile.mk      |   1 +
+ src/soc/amd/common/block/psp/psp_efs.c        |  64 +++++++
+ src/soc/amd/vermeer/chip.c                    |   1 +
+ src/soc/amd/vermeer/dxio.c                    |  55 +++++-
+ src/soc/amd/vermeer/fch.c                     |   7 +
+ src/soc/amd/vermeer/include/soc/dxio.h        |   2 +
+ src/soc/amd/vermeer/include/soc/nbio.h        |   5 +
+ src/soc/amd/vermeer/mp.c                      |   5 +-
+ src/soc/amd/vermeer/nbio.c                    |  16 ++
+ src/soc/amd/vermeer/pcie.c                    |   3 +-
+ 17 files changed, 363 insertions(+), 8 deletions(-)
+ create mode 100644 src/drivers/amd/promontory19/Kconfig
+ create mode 100644 src/drivers/amd/promontory19/Makefile.mk
+ create mode 100644 src/drivers/amd/promontory19/promontory19.c
+
+diff --git a/src/drivers/amd/promontory19/Kconfig b/src/drivers/amd/promontory19/Kconfig
+new file mode 100644
+index 0000000000..060b703080
+--- /dev/null
++++ b/src/drivers/amd/promontory19/Kconfig
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config DRIVERS_AMD_PROMONTORY19
++	bool
++	help
++	  Load the firmware of the AMD A520 and B550 chipsets. It comes with
++	  the AMD firmware in the flash.
+diff --git a/src/drivers/amd/promontory19/Makefile.mk b/src/drivers/amd/promontory19/Makefile.mk
+new file mode 100644
+index 0000000000..564f373d77
+--- /dev/null
++++ b/src/drivers/amd/promontory19/Makefile.mk
+@@ -0,0 +1,3 @@
++## SPDX-License-Identifier: GPL-2.0-only
++
++ramstage-$(CONFIG_DRIVERS_AMD_PROMONTORY19) += promontory19.c
+diff --git a/src/drivers/amd/promontory19/promontory19.c b/src/drivers/amd/promontory19/promontory19.c
+new file mode 100644
+index 0000000000..aa3360a7b8
+--- /dev/null
++++ b/src/drivers/amd/promontory19/promontory19.c
+@@ -0,0 +1,180 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * The AMD A520 and B550 chipsets (Promontory 19) run on firmware in the USB controller's 8051
++ * processor. They cannot store it, so the host has to load it after every reset.
++ *
++ * The register names are those of https://github.com/cyrozap/asmedia-xhc-re.
++ */
++
++#include <amdblocks/psp.h>
++#include <commonlib/endian.h>
++#include <console/console.h>
++#include <device/device.h>
++#include <device/mmio.h>
++#include <device/pci.h>
++#include <device/pci_ids.h>
++#include <timer.h>
++#include <types.h>
++
++/* PCI configuration space */
++#define CODE_RAM_ADDR			0xe2
++#define CODE_ACCESS			0xef
++#define  CODE_ACCESS_WRITE		BIT(7)
++
++/* BAR 0 */
++#define USBCMD				0x20
++#define  USBCMD_HCRST			BIT(1)
++#define USBSTS				0x24
++#define  USBSTS_CNR			BIT(11)
++#define MMIO_ACCESS_ADDRESS		0x3000
++#define MMIO_ACCESS_WRITE_DATA		0x3004
++#define MMIO_ACCESS_READ_DATA		0x3008
++#define MMIO_ACCESS_STATUS		0x3009
++#define  MMIO_ACCESS_BUSY		BIT(7)
++#define CODE_RAM_WRITE_DATA		0x3010
++
++/* The 8051's own registers, reached through MMIO_ACCESS_* */
++#define CPU_MISC			0x500e
++#define  CODE_RAM_WRITE_ENABLE		BIT(0)
++#define CPU_MODE_NEXT			0x5040
++#define  CODE_LOCATION_RAM		BIT(0)
++#define  CLOCK_DIV_2			BIT(1)
++#define CPU_EXEC_CTRL			0x5042
++#define  CPU_RESET			BIT(0)
++
++#define TIMEOUT_MS			1000
++
++#define FIRMWARE_SIGNATURE		0x5f54505f	/* "_PT_" */
++#define CODE_RAM_SIZE			(128 * KiB)
++#define CODE_RAM_BANK			(32 * KiB)
++
++static struct {
++	uint32_t signature;
++	uint32_t size;		/* of the header and the code */
++	uint32_t checksum;	/* sum of the code's bytes */
++	uint8_t code[256 * KiB];
++} firmware;
++
++static bool chip_idle(uintptr_t bar)
++{
++	return wait_ms(TIMEOUT_MS, !(read8p(bar + MMIO_ACCESS_STATUS) & MMIO_ACCESS_BUSY));
++}
++
++static bool write_chip(uintptr_t bar, uint16_t reg, uint8_t value)
++{
++	write16p(bar + MMIO_ACCESS_ADDRESS, reg);
++	if (!chip_idle(bar))
++		return false;
++	write8p(bar + MMIO_ACCESS_WRITE_DATA, value);
++	return chip_idle(bar);
++}
++
++static bool reset_done(uintptr_t bar)
++{
++	return wait_ms(TIMEOUT_MS, !(read32p(bar + USBCMD) & USBCMD_HCRST));
++}
++
++/* The USB port settings are protected: each needs a key in the register next to it first. */
++static bool write_key(uintptr_t bar, uint16_t reg)
++{
++	return write_chip(bar, reg, 0x78) && write_chip(bar, reg + 1, 0x56) &&
++	       write_chip(bar, reg + 2, 0x34) && write_chip(bar, reg + 3, 0x12);
++}
++
++static bool enable_usb_ports(uintptr_t bar)
++{
++	return write_key(bar, 0xa520) &&
++	       write_chip(bar, 0xb522, 0xfe) && write_chip(bar, 0xb523, 0x7f) &&
++	       write_key(bar, 0xa51c) &&
++	       write_chip(bar, 0xc51c, 0x10) &&
++	       write_key(bar, 0xa520) &&
++	       write_chip(bar, 0xc51e, 0xff) && write_chip(bar, 0xc51f, 0x03);
++}
++
++/* The chip has four banks. Each write to the data port fills a word in two of them. */
++static bool write_code_ram(struct device *dev, uintptr_t bar)
++{
++	for (size_t bank = 0; bank < 2; bank++) {
++		const uint16_t base = bank * CODE_RAM_BANK;
++		const uint8_t *low = firmware.code + bank * 2 * CODE_RAM_BANK;
++		const uint8_t *high = low + CODE_RAM_BANK;
++
++		pci_write_config16(dev, CODE_RAM_ADDR, base);
++		for (size_t i = 0; i < CODE_RAM_BANK; i += 2) {
++			write32p(bar + CODE_RAM_WRITE_DATA,
++				 read_le16(high + i) << 16 | read_le16(low + i));
++			/* The address moves on when the chip has taken the data. */
++			if (!wait_ms(TIMEOUT_MS,
++				     pci_read_config16(dev, CODE_RAM_ADDR) != base + i))
++				return false;
++		}
++	}
++	return true;
++}
++
++static bool load_firmware(struct device *dev, uintptr_t bar)
++{
++	if (!write_chip(bar, CPU_MODE_NEXT, CLOCK_DIV_2) ||
++	    !write_chip(bar, CPU_EXEC_CTRL, CPU_RESET) || !reset_done(bar))
++		return false;
++
++	write_chip(bar, CPU_MISC, CODE_RAM_WRITE_ENABLE);
++	pci_write_config8(dev, CODE_ACCESS, CODE_ACCESS_WRITE);
++	const bool written = write_code_ram(dev, bar);
++	if (written)
++		write_chip(bar, CPU_MODE_NEXT, CLOCK_DIV_2 | CODE_LOCATION_RAM);
++	pci_write_config8(dev, CODE_ACCESS, 0);
++	write_chip(bar, CPU_MISC, 0);
++
++	return written && reset_done(bar) &&
++	       wait_ms(TIMEOUT_MS, !(read32p(bar + USBSTS) & USBSTS_CNR));
++}
++
++static bool read_firmware(void)
++{
++	const size_t header = offsetof(typeof(firmware), code);
++	const size_t size = efs_read_promontory_fw(&firmware);
++	uint32_t sum = 0;
++
++	if (size <= header || size > header + CODE_RAM_SIZE)
++		return false;
++	for (size_t i = 0; i < size - header; i++)
++		sum += firmware.code[i];
++	return sum == firmware.checksum;
++}
++
++static void promontory19_init(struct device *dev)
++{
++	const struct resource *res = probe_resource(dev, PCI_BASE_ADDRESS_0);
++	struct stopwatch sw;
++
++	if (!res || !read_firmware()) {
++		printk(BIOS_ERR, "%s: no firmware for the chipset\n", dev_path(dev));
++		return;
++	}
++
++	stopwatch_init(&sw);
++	const bool ok = enable_usb_ports(res->base) && load_firmware(dev, res->base);
++	printk(ok ? BIOS_INFO : BIOS_ERR, "%s: chipset firmware %s after %lld ms\n",
++	       dev_path(dev), ok ? "runs" : "failed", stopwatch_duration_msecs(&sw));
++}
++
++static struct device_operations promontory19_ops = {
++	.read_resources		= pci_dev_read_resources,
++	.set_resources		= pci_dev_set_resources,
++	.enable_resources	= pci_dev_enable_resources,
++	.init			= promontory19_init,
++	.ops_pci		= &pci_dev_ops_pci,
++};
++
++static const unsigned short pci_device_ids[] = {
++	PCI_DID_AMD_B550_XHCI,
++	0
++};
++
++static const struct pci_driver promontory19 __pci_driver = {
++	.ops		= &promontory19_ops,
++	.vendor		= PCI_VID_AMD,
++	.devices	= pci_device_ids,
++};
+diff --git a/src/include/device/pci_ids.h b/src/include/device/pci_ids.h
+index 1b8bc776b1..67ab87158c 100644
+--- a/src/include/device/pci_ids.h
++++ b/src/include/device/pci_ids.h
+@@ -600,6 +600,7 @@
+ #define PCI_DID_AMD_FAM17H_MODELA0H_XHCI0			0x1503
+ #define PCI_DID_AMD_FAM17H_MODELA0H_XHCI1			0x1504
+ #define PCI_DID_AMD_FAM17H_MODELA0H_XHCI2			0x1505
++#define PCI_DID_AMD_B550_XHCI					0x43EE
+ #define PCI_DID_AMD_FAM17H_MODEL18H_DF0				0x15E8
+ #define PCI_DID_AMD_FAM17H_MODEL18H_DF1				0x15E9
+ #define PCI_DID_AMD_FAM17H_MODEL18H_DF2				0x15EA
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+index 0d14aeaa56..b8aabf44b3 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+@@ -7,7 +7,9 @@ config BOARD_SPECIFIC_OPTIONS
+ 	select ACPI_S1_NOT_SUPPORTED
+ 	select AZALIA_HDA_CODEC_SUPPORT
+ 	select BOARD_ROMSIZE_KB_16384
++	select DRIVERS_AMD_PROMONTORY19
+ 	select NO_UART_ON_SUPERIO
++	select PCIEXP_SUPPORT_RESIZABLE_BARS
+ 	select SOC_AMD_VERMEER
+ 	select SPI_FLASH_MACRONIX
+ 
+@@ -17,4 +19,13 @@ config MAINBOARD_DIR
+ config MAINBOARD_PART_NUMBER
+ 	default "B550 AORUS ELITE V2"
+ 
++config MAINBOARD_SMBIOS_MANUFACTURER
++	default "Gigabyte Technology Co., Ltd."
++
++config ALWAYS_ALLOW_ABOVE_4G_ALLOCATION
++	default y
++
++config PCIEXP_DEFAULT_MAX_RESIZABLE_BAR_BITS
++	default 36
++
+ endif
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/ports.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/ports.c
+index e4a394e4ff..190b725d70 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/ports.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/ports.c
+@@ -11,9 +11,9 @@ static const struct vermeer_pcie_port ports[] = {
+ 		.devfn = PCI_DEVFN(3, 1),
+ 		.reset_gpio = GPIO_136,
+ 	},
+-	{	/* M2A_CPU */
++	{	/* M2A_CPU, uses four of these lanes */
+ 		.first_lane = 0,
+-		.last_lane = 3,
++		.last_lane = 7,
+ 		.devfn = PCI_DEVFN(1, 1),
+ 		.reset_gpio = GPIO_3,
+ 	},
+diff --git a/src/soc/amd/common/block/include/amdblocks/psp.h b/src/soc/amd/common/block/include/amdblocks/psp.h
+index 004082a6eb..5e639af540 100644
+--- a/src/soc/amd/common/block/include/amdblocks/psp.h
++++ b/src/soc/amd/common/block/include/amdblocks/psp.h
+@@ -138,4 +138,10 @@ int psp_ab_recovery_toggle_bootpartition(void);
+  */
+ bool read_efs_spi_settings(uint8_t *mode, uint8_t *speed);
+ 
++/*
++ * Parse the EFS region in flash to get the Promontory chipset FW address.
++ * Parse its header o obtain its size and return it.
++ */
++size_t efs_read_promontory_fw(void *buf);
++
+ #endif /* AMD_BLOCK_PSP_H */
+diff --git a/src/soc/amd/common/block/psp/Makefile.mk b/src/soc/amd/common/block/psp/Makefile.mk
+index 2763a05f7a..1b45c8c601 100644
+--- a/src/soc/amd/common/block/psp/Makefile.mk
++++ b/src/soc/amd/common/block/psp/Makefile.mk
+@@ -9,6 +9,7 @@ smm-y += psp_smm.c
+ 
+ bootblock-y += psp_efs.c
+ verstage-y += psp_efs.c
++ramstage-y += psp_efs.c
+ 
+ ramstage-$(CONFIG_AMD_CRB_FTPM) += ftpm.c
+ 
+diff --git a/src/soc/amd/common/block/psp/psp_efs.c b/src/soc/amd/common/block/psp/psp_efs.c
+index 84632b4168..c0b702468f 100644
+--- a/src/soc/amd/common/block/psp/psp_efs.c
++++ b/src/soc/amd/common/block/psp/psp_efs.c
+@@ -3,10 +3,14 @@
+ #include <amdblocks/psp.h>
+ #include <boot_device.h>
+ #include <commonlib/region.h>
++#include <console/console.h>
+ #include <device/mmio.h>
+ #include <vendorcode/amd/psp/psp_efs.h>
++#include <string.h>
+ #include <types.h>
+ 
++#define PSP_FW_FILE_HEADER_SIZE		256
++
+ bool read_efs_spi_settings(uint8_t *mode, uint8_t *speed)
+ {
+ 	bool ret = false;
+@@ -41,3 +45,63 @@ bool read_efs_spi_settings(uint8_t *mode, uint8_t *speed)
+ 	rdev_munmap(boot_device_ro(), efs);
+ 	return ret;
+ }
++
++size_t efs_read_promontory_fw(void *buf)
++{
++	struct embedded_firmware *efs;
++	const struct region_device *boot_dev = boot_device_ro();
++	uint8_t file_header[PSP_FW_FILE_HEADER_SIZE + 8];
++	size_t read_bytes, fw_size;
++	uint32_t offset;
++
++	if (!boot_dev || !buf)
++		return 0;
++
++	efs = rdev_mmap(boot_dev, CONFIG_AMD_FWM_POSITION, sizeof(*efs));
++	if (!efs)
++		return 0;
++
++	if (efs->signature != EMBEDDED_FW_SIGNATURE) {
++		rdev_munmap(boot_dev, efs);
++		return 0;
++	}
++
++	/* This is a physical address or an offset in the flash. */
++	offset = efs->promontory_fw_ptr & (16 * MiB - 1);
++	rdev_munmap(boot_dev, efs);
++
++	read_bytes = rdev_readat(boot_dev, file_header, offset, sizeof(file_header));
++	if (read_bytes != sizeof(file_header))
++		return 0;
++
++	/* Get Promontory FW size */
++	if (strncmp((char *)&file_header[0x10], "$PS1", 4)) {
++		/* Check Promontory FW signature */
++		if (!strncmp((char *)file_header, "_PT_", 4))
++			fw_size = *(uint32_t *)&file_header[4];
++		else
++			return 0;
++	} else {
++		/* Check Promontory FW signature */
++		if (!strncmp((char *)&file_header[PSP_FW_FILE_HEADER_SIZE], "_PT_", 4))
++			fw_size = *(uint32_t *)&file_header[PSP_FW_FILE_HEADER_SIZE + 4];
++		else
++			return 0;
++
++		offset += PSP_FW_FILE_HEADER_SIZE;
++	}
++
++	if (fw_size > 256 * KiB) {
++		printk(BIOS_DEBUG, "Found Promontory FW too big (size: %lx)\n", fw_size);
++		return 0;
++	}
++
++	printk(BIOS_DEBUG, "Found Promontory FW @ 0x%08x (size: %lx)\n",
++		offset, fw_size);
++
++	read_bytes = rdev_readat(boot_dev, buf, offset, fw_size);
++	if (read_bytes != fw_size)
++		return 0;
++
++	return fw_size;
++}
+diff --git a/src/soc/amd/vermeer/chip.c b/src/soc/amd/vermeer/chip.c
+index e56e370caa..f062939c8d 100644
+--- a/src/soc/amd/vermeer/chip.c
++++ b/src/soc/amd/vermeer/chip.c
+@@ -71,6 +71,7 @@ static void soc_init(void *chip_info)
+ 
+ static void soc_final(void *chip_info)
+ {
++	vermeer_speed_up_chipset_link();
+ 	vermeer_hide_unused_bridges();
+ }
+ 
+diff --git a/src/soc/amd/vermeer/dxio.c b/src/soc/amd/vermeer/dxio.c
+index cae8370fd1..85b7b0230f 100644
+--- a/src/soc/amd/vermeer/dxio.c
++++ b/src/soc/amd/vermeer/dxio.c
+@@ -5,7 +5,7 @@
+ #include <cpu/x86/cache.h>
+ #include <delay.h>
+ #include <device/device.h>
+-#include <device/pci_def.h>
++#include <device/pci.h>
+ #include <gpio.h>
+ #include <soc/dxio.h>
+ #include <soc/smu.h>
+@@ -23,7 +23,6 @@
+ enum dxio_op {
+ 	DXIO_OP_INIT = 0x00,
+ 	DXIO_OP_GET_SM_STATE = 0x09,
+-	DXIO_OP_GET_VERSION = 0x13,
+ 	DXIO_OP_GET_ENGINE_CONFIG = 0x14,
+ 	DXIO_OP_SET_VAR = 0x22,
+ 	DXIO_OP_LOAD_DATA = 0x23,
+@@ -35,7 +34,6 @@ enum dxio_op {
+ };
+ 
+ #define DXIO_RESULT_OK			3
+-#define DXIO_VERSION_3_1		0x301
+ 
+ /* DXIO_OP_SET_VAR */
+ #define DXIO_VAR_SKIP_PSP		0x0d
+@@ -64,11 +62,18 @@ enum dxio_op {
+ 
+ enum dxio_sm_state {
+ 	DXIO_SM_CONFIGURED = 0x05,
++	DXIO_SM_EARLY_TRAINED = 0x07,
+ 	DXIO_SM_DONE = 0x0d,
+ 	DXIO_SM_MAPPED = 0x0f,
+ };
+ 
+ #define DXIO_TIMEOUT_MS			10000
++#define LINK_SPEED_TIMEOUT_MS		1000
++#define CHIPSET_LINK_SPEED		3
++#define LINK_STATUS_SPEED		0xf	/* in PCI_EXP_LNKSTA */
++
++/* Bus number of the chipset until the PCI enumeration */
++#define EARLY_CHIPSET_BUS		2
+ 
+ struct dxio_engine {
+ 	uint8_t type;
+@@ -249,6 +254,25 @@ static enum cb_err start_training(void)
+ 	return dxio_simple_rpc(DXIO_OP_SM_START);
+ }
+ 
++/* The DXIO firmware goes on to access the chipset behind the link that it trained first. */
++static enum cb_err dxio_set_chipset_bus(const struct vermeer_pcie_port *ports)
++{
++	if (dxio_get_config())
++		return CB_ERR;
++
++	for (size_t i = 0; i < config.engine_count; i++) {
++		struct device *root = pcidev_path_on_root(ports[i].devfn);
++
++		if (!ports[i].chipset || !root)
++			continue;
++		pci_write_config8(root, PCI_SECONDARY_BUS, EARLY_CHIPSET_BUS);
++		pci_write_config8(root, PCI_SUBORDINATE_BUS, EARLY_CHIPSET_BUS);
++		config.engines[i].devfn = EARLY_CHIPSET_BUS << 8;
++	}
++
++	return dxio_load_config();
++}
++
+ static enum cb_err train_links(const struct vermeer_pcie_port *ports)
+ {
+ 	struct pcie_port assigned[DXIO_MAX_ENGINES];
+@@ -286,6 +310,9 @@ static enum cb_err train_links(const struct vermeer_pcie_port *ports)
+ 			pcie_map_ports(assigned, count);
+ 		} else if (event == DXIO_EVENT_SM && state == DXIO_SM_CONFIGURED) {
+ 			pcie_configure_ports(assigned, count);
++		} else if (event == DXIO_EVENT_SM && state == DXIO_SM_EARLY_TRAINED) {
++			if (dxio_set_chipset_bus(ports))
++				return CB_ERR;
+ 		}
+ 
+ 		if (dxio_simple_rpc(DXIO_OP_SM_RESUME))
+@@ -320,3 +347,25 @@ void vermeer_train_pcie_links(void)
+ 			dev->enabled = trained;
+ 	}
+ }
++
++void vermeer_speed_up_chipset_link(void)
++{
++	size_t count;
++	const struct vermeer_pcie_port *ports = mainboard_get_pcie_ports(&count);
++
++	for (size_t i = 0; i < MIN(count, config.engine_count); i++) {
++		uint32_t args[SMU_NUM_ARGS] = { 0, DXIO_ENGINE_PCIE, CHIPSET_LINK_SPEED, i };
++		struct device *root = pcidev_path_on_root(ports[i].devfn);
++
++		if (!ports[i].chipset || !is_dev_enabled(root))
++			continue;
++
++		const unsigned int cap = pci_find_capability(root, PCI_CAP_ID_PCIE);
++
++		if (dxio_rpc(DXIO_OP_SET_LINK_SPEED, args) ||
++		    !wait_ms(LINK_SPEED_TIMEOUT_MS,
++			     (pci_read_config16(root, cap + PCI_EXP_LNKSTA) &
++			      LINK_STATUS_SPEED) == CHIPSET_LINK_SPEED))
++			printk(BIOS_ERR, "The chipset's link is still slow\n");
++	}
++}
+diff --git a/src/soc/amd/vermeer/fch.c b/src/soc/amd/vermeer/fch.c
+index 80cf504c5e..14d63423a4 100644
+--- a/src/soc/amd/vermeer/fch.c
++++ b/src/soc/amd/vermeer/fch.c
+@@ -77,9 +77,16 @@ static void fch_init_acpi_ports(void)
+ 				PM_ACPI_TIMER_EN_EN);
+ }
+ 
++/* Super I/O chips use this clock, also for their fan control. */
++static void fch_enable_48mhz_output(void)
++{
++	misc_write32(MISC_CLK_CNTL1, misc_read32(MISC_CLK_CNTL1) | BP_X48M0_OUTPUT_EN);
++}
++
+ void fch_init(void *chip_info)
+ {
+ 	set_resets_to_cold();
++	fch_enable_48mhz_output();
+ 	i2c_soc_init();
+ 	fch_init_acpi_ports();
+ 	acpi_pm_gpe_add_events_print_events();
+diff --git a/src/soc/amd/vermeer/include/soc/dxio.h b/src/soc/amd/vermeer/include/soc/dxio.h
+index a3bde44ce4..5d95b1c846 100644
+--- a/src/soc/amd/vermeer/include/soc/dxio.h
++++ b/src/soc/amd/vermeer/include/soc/dxio.h
+@@ -22,5 +22,7 @@ struct vermeer_pcie_port {
+ const struct vermeer_pcie_port *mainboard_get_pcie_ports(size_t *count);
+ 
+ void vermeer_train_pcie_links(void);
++/* The chipset's link starts at Gen1. It can be faster once the chipset has its firmware. */
++void vermeer_speed_up_chipset_link(void);
+ 
+ #endif /* AMD_VERMEER_DXIO_H */
+diff --git a/src/soc/amd/vermeer/include/soc/nbio.h b/src/soc/amd/vermeer/include/soc/nbio.h
+index ac0388e2a4..5c4967f94f 100644
+--- a/src/soc/amd/vermeer/include/soc/nbio.h
++++ b/src/soc/amd/vermeer/include/soc/nbio.h
+@@ -32,6 +32,11 @@
+ #define IOMMU_L2_SB_LOCATION		0x1420112c
+ #define IOAPIC_BR_INTERRUPT_ROUTING(n)	(0x14600040 + (n) * 4)
+ #define NBIF1_INTR_LINE_ENABLE		0x1083a008	/* one bit per PCI function */
++/* Straps of the functions behind 07.1 (nbif 0) and 08.1 (nbif 1) */
++#define NBIF_STRAP(nbif, func, n)	(0x10434000 + (nbif) * 0x400000 + (func) * 0x200 + (n) * 4)
++#define  NBIF_STRAP2_AER_EN		BIT(16)
++#define  NBIF_STRAP2_ACS_EN		BIT(17)
++#define  NBIF_STRAP4_FLR_EN		BIT(22)
+ 
+ void vermeer_nbio_init(void);
+ void vermeer_hide_unused_bridges(void);
+diff --git a/src/soc/amd/vermeer/mp.c b/src/soc/amd/vermeer/mp.c
+index 427fe00978..9421869960 100644
+--- a/src/soc/amd/vermeer/mp.c
++++ b/src/soc/amd/vermeer/mp.c
+@@ -86,8 +86,9 @@ enum cb_err soc_amd_mp_start_aps(int ap_count)
+ 		started += popcnt(aps);
+ 	}
+ 
+-	printk(BIOS_DEBUG, "Started %d of %d APs\n", started, ap_count);
+-	return started == ap_count ? CB_SUCCESS : CB_ERR;
++	if (started != ap_count)
++		printk(BIOS_WARNING, "Started %d of %d APs\n", started, ap_count);
++	return CB_SUCCESS;
+ }
+ 
+ void soc_amd_post_mp_init(void)
+diff --git a/src/soc/amd/vermeer/nbio.c b/src/soc/amd/vermeer/nbio.c
+index dc272adece..ae1b2f0206 100644
+--- a/src/soc/amd/vermeer/nbio.c
++++ b/src/soc/amd/vermeer/nbio.c
+@@ -53,6 +53,21 @@ static void init_interrupt_routing(void)
+ 		    BIT(PCI_FUNC(HDA_DEVFN)));
+ }
+ 
++/* An OS can isolate and reset the internal devices only with these PCIe features. */
++static void init_internal_devices(void)
++{
++	/* Number of functions behind 07.1 and 08.1 */
++	static const uint8_t functions[] = { 3, 5 };
++
++	for (size_t nbif = 0; nbif < ARRAY_SIZE(functions); nbif++) {
++		for (size_t i = 0; i < functions[nbif]; i++) {
++			smn_clrsetbits32(NBIF_STRAP(nbif, i, 2), 0,
++					 NBIF_STRAP2_AER_EN | NBIF_STRAP2_ACS_EN);
++			smn_clrsetbits32(NBIF_STRAP(nbif, i, 4), 0, NBIF_STRAP4_FLR_EN);
++		}
++	}
++}
++
+ /* The IOHC sends DMA to DRAM only below these limits. */
+ static void init_top_of_memory(void)
+ {
+@@ -78,6 +93,7 @@ void vermeer_nbio_init(void)
+ 
+ 	init_top_of_memory();
+ 	init_interrupt_routing();
++	init_internal_devices();
+ 	enable_mmio_window(SMU_BASE_ADDR_LO, SMU_MMIO_BASE);
+ 	enable_mmio_window(IOAPIC_BASE_ADDR_LO, GNB_IO_APIC_ADDR);
+ 
+diff --git a/src/soc/amd/vermeer/pcie.c b/src/soc/amd/vermeer/pcie.c
+index fe3f92963c..390f3d021f 100644
+--- a/src/soc/amd/vermeer/pcie.c
++++ b/src/soc/amd/vermeer/pcie.c
+@@ -45,10 +45,11 @@ static void write_port_straps(const struct pcie_port *port, const struct pcie_st
+ 			    straps[i].value);
+ }
+ 
+-/* Let the memories of the buffers sleep while no link needs them. */
+ void pcie_init_cores(void)
+ {
+ 	static const struct pcie_setting settings[] = {
++		{ PCIE_STRAP_F0, 0, STRAP_F0_ATOMIC_EN | STRAP_F0_ATOMIC_ROUTING_EN },
++		/* Let the memories of the buffers sleep while no link needs them. */
+ 		{ PCIE_CNTL2, 0,
+ 		  SLV_MEM_SD_EN | MST_MEM_SD_EN | REPLAY_MEM_SD_EN |
+ 		  SLV_MEM_DS_EN | MST_MEM_DS_EN | REPLAY_MEM_DS_EN },

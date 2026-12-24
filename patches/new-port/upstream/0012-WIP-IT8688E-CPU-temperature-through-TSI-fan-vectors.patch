@@ -1,0 +1,552 @@
+From 036ea361df245ca95e6411adf9cdfc925487141e Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 08:06:42 +0300
+Subject: [PATCH 12/21] WIP: IT8688E, CPU temperature through TSI, fan vectors
+
+---
+ .../gigabyte/b550_aorus_elite_v2/Kconfig      |  1 +
+ .../b550_aorus_elite_v2/devicetree.cb         | 66 ++++++++++++++++
+ src/superio/ite/common/Kconfig                | 14 ++++
+ src/superio/ite/common/env_ctrl.c             | 76 ++++++++++++++++++-
+ src/superio/ite/common/env_ctrl.h             | 41 +++++++++-
+ src/superio/ite/common/env_ctrl_chip.h        | 12 +++
+ src/superio/ite/it8688e/Kconfig               | 22 ++++++
+ src/superio/ite/it8688e/Makefile.mk           |  3 +
+ src/superio/ite/it8688e/chip.h                | 12 +++
+ src/superio/ite/it8688e/it8688e.h             | 14 ++++
+ src/superio/ite/it8688e/superio.c             | 72 ++++++++++++++++++
+ 11 files changed, 330 insertions(+), 3 deletions(-)
+ create mode 100644 src/superio/ite/it8688e/Kconfig
+ create mode 100644 src/superio/ite/it8688e/Makefile.mk
+ create mode 100644 src/superio/ite/it8688e/chip.h
+ create mode 100644 src/superio/ite/it8688e/it8688e.h
+ create mode 100644 src/superio/ite/it8688e/superio.c
+
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+index b8aabf44b3..8f8fb13167 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/Kconfig
+@@ -12,6 +12,7 @@ config BOARD_SPECIFIC_OPTIONS
+ 	select PCIEXP_SUPPORT_RESIZABLE_BARS
+ 	select SOC_AMD_VERMEER
+ 	select SPI_FLASH_MACRONIX
++	select SUPERIO_ITE_IT8688E
+ 
+ config MAINBOARD_DIR
+ 	default "gigabyte/b550_aorus_elite_v2"
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+index caed6114ba..1cd7628ae3 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+@@ -23,5 +23,71 @@ chip soc/amd/vermeer
+ 		# The board has no SATA ports of the CPU.
+ 		device ref internal_bridge_8_2 off end
+ 		device ref internal_bridge_8_3 off end
++
++		device ref lpc_bridge on
++			chip superio/ite/it8688e
++				register "ec.vin_mask" = "VIN_ALL"
++				register "TMPIN1.mode" = "THERMAL_RESISTOR"
++				register "TMPIN2.mode" = "THERMAL_RESISTOR"
++				register "TMPIN3.mode" = "THERMAL_TSI"
++
++				# CPU_FAN
++				register "FAN1" = "{
++					.mode = FAN_SMART_AUTOMATIC,
++					.smart = {
++						.tmpin = 3,
++						.tmp_start = 20,
++						.tmp_full = 90,
++						.tmp_limit = 100,
++						.pwm_start = 46,
++						.vector = {{ 30, 0 }, { 73, 106 }, { 77, -55 }},
++					},
++				}"
++				# SYS_FAN1, always at full speed
++				register "FAN2" = "{
++					.mode = FAN_SMART_AUTOMATIC,
++					.smart = { .tmpin = 3, .tmp_full = 1 },
++				}"
++				# SYS_FAN2
++				register "FAN3" = "{
++					.mode = FAN_SMART_AUTOMATIC,
++					.smart = {
++						.tmpin = 3,
++						.tmp_start = 20,
++						.tmp_full = 100,
++						.tmp_limit = 100,
++						.pwm_start = 41,
++						.vector = {{ 30, 0 }, { 66, 18 }, { 95, 109 }},
++					},
++				}"
++				# SYS_FAN3
++				register "FAN4" = "{
++					.mode = FAN_SMART_AUTOMATIC,
++					.smart = {
++						.tmpin = 1,
++						.tmp_start = 20,
++						.tmp_full = 60,
++						.tmp_limit = 100,
++						.pwm_start = 28,
++						.slope = 28,
++						.vector = {{ 30, 0 }, { 40, 0 }, { 50, 36 }},
++					},
++				}"
++				# CPU_OPT, for a water pump: always at full speed
++				register "FAN5" = "{
++					.mode = FAN_SMART_AUTOMATIC,
++					.smart = { .tmpin = 3, .tmp_full = 1 },
++				}"
++
++				device pnp 2e.4 on	# Environment controller
++					io 0x60 = 0xa40
++					io 0x62 = 0xa30
++					irq 0x70 = 0
++				end
++				device pnp 2e.7 on	# GPIO
++					irq 0x2a = 0x80	# Two pins are the SMBus to the CPU.
++				end
++			end
++		end
+ 	end
+ end
+diff --git a/src/superio/ite/common/Kconfig b/src/superio/ite/common/Kconfig
+index ecbebdb647..32364cc4eb 100644
+--- a/src/superio/ite/common/Kconfig
++++ b/src/superio/ite/common/Kconfig
+@@ -91,6 +91,20 @@ config SUPERIO_ITE_ENV_CTRL_TMPIN_SRC_SEL
+ 	  to" field of the temperature channel enable register (which is reserved
+ 	  on these parts). Mutually exclusive with EXT_ANY_TMPIN.
+ 
++config SUPERIO_ITE_ENV_CTRL_TSI
++	bool
++	depends on SUPERIO_ITE_ENV_CTRL_BANK_SEL
++	help
++	  The chip can read the temperature of an AMD CPU through SB-TSI with
++	  its SMBus host.
++
++config SUPERIO_ITE_ENV_CTRL_FAN_OWN_VECTORS
++	bool
++	depends on SUPERIO_ITE_ENV_CTRL_BANK_SEL && SUPERIO_ITE_ENV_CTRL_5FANS
++	help
++	  Each fan has three vectors of its own in bank 2, and the polarity of
++	  its output is selected in its control register.
++
+ config SUPERIO_ITE_ENV_CTRL_NO_FULLSPEED_SETTING
+ 	bool
+ 	help
+diff --git a/src/superio/ite/common/env_ctrl.c b/src/superio/ite/common/env_ctrl.c
+index 0ea44a6514..5ebc7f6849 100644
+--- a/src/superio/ite/common/env_ctrl.c
++++ b/src/superio/ite/common/env_ctrl.c
+@@ -5,6 +5,8 @@
+ #include <stddef.h>
+ #include <superio/hwm5_conf.h>
+ #include <option.h>
++#include <timer.h>
++#include <types.h>
+ 
+ #include "env_ctrl.h"
+ #include "env_ctrl_chip.h"
+@@ -78,6 +80,27 @@ static void set_tmpin_source(const u16 base, const u8 tmpin, const u8 src)
+ 	pnp_write_hwm5_index(base, ITE_EC_BANK_SELECT, bank);
+ }
+ 
++/* Let the chip read the temperature of an AMD CPU continuously. */
++static void enable_tsi(const u16 base, const u8 tmpin)
++{
++	pnp_write_hwm5_index(base, ITE_EC_INTERFACE_SELECT, ITE_EC_INTERFACE_SMB_ENABLE |
++		ITE_EC_INTERFACE_SEL_DISABLE | ITE_EC_INTERFACE_CLOCK_24MHZ);
++
++	pnp_write_hwm5_index(base, ITE_EC_SMBUS_STATUS, ITE_EC_SMBUS_STATUS_DONE);
++	pnp_write_hwm5_index(base, ITE_EC_SMBUS_ADDRESS, SBTSI_ADDRESS);
++	pnp_write_hwm5_index(base, ITE_EC_SMBUS_COMMAND, SBTSI_CONFIG);
++	pnp_write_hwm5_index(base, ITE_EC_SMBUS_DATA, SBTSI_CONFIG_STOP);
++	pnp_write_hwm5_index(base, ITE_EC_SMBUS_CONTROL, ITE_EC_SMBUS_START);
++	mdelay(2);
++
++	pnp_write_hwm5_index(base, ITE_EC_SMBUS_ADDRESS, SBTSI_ADDRESS | ITE_EC_SMBUS_READ);
++	pnp_write_hwm5_index(base, ITE_EC_SMBUS_COMMAND, SBTSI_CPU_TEMP);
++	pnp_write_hwm5_index(base, ITE_EC_SMBUS_CONTROL,
++		ITE_EC_SMBUS_POLL | ITE_EC_SMBUS_REPORTS_TO(tmpin) | ITE_EC_SMBUS_START);
++
++	set_tmpin_source(base, tmpin, ITE_EC_TMPIN_SRC_SMBUS);
++}
++
+ /*
+  * Set up External Temperature to read via PECI or thermal diode/resistor
+  * into TMPINx register
+@@ -128,6 +151,13 @@ static void enable_tmpin(const u16 base, const u8 tmpin,
+ 		}
+ 		enable_peci(base);
+ 
++		break;
++	case THERMAL_TSI:
++		if (!CONFIG(SUPERIO_ITE_ENV_CTRL_TSI)) {
++			printk(BIOS_WARNING, "TSI not supported on this Super I/O\n");
++			return;
++		}
++		enable_tsi(base, tmpin);
+ 		break;
+ 	case THERMAL_DIODE:
+ 		reg |= ITE_EC_ADC_TEMP_DIODE_MODE(tmpin);
+@@ -162,6 +192,32 @@ static void enable_tmpin(const u16 base, const u8 tmpin,
+ 	pnp_write_hwm5_index(base, ITE_EC_CONFIGURATION, reg);
+ }
+ 
++static void set_own_vectors(const u16 base, const u8 fan,
++			    const struct ite_ec_fan_smartconfig *const conf)
++{
++	pnp_unset_and_set_hwm5_index(base, ITE_EC_BANK_SELECT,
++		ITE_EC_BANK_SELECT_MASK, ITE_EC_BANK_SELECT_BANK(2));
++
++	for (u8 i = 0; i < ITE_EC_FAN_OWN_VECTOR_CNT; i++) {
++		const s8 slope = conf->vector[i].slope;
++
++		pnp_write_hwm5_index(base, ITE_EC_FAN_OWN_VEC_START(fan, i),
++			conf->vector[i].tmp_start);
++		pnp_write_hwm5_index(base, ITE_EC_FAN_OWN_VEC_SLOPE(fan, i),
++			ITE_EC_FAN_OWN_VEC_ENABLE | (slope < 0 ? -slope : slope));
++		pnp_write_hwm5_index(base, ITE_EC_FAN_OWN_VEC_TMPIN(fan, i),
++			(conf->tmpin - 1) << 5);
++		pnp_write_hwm5_index(base, ITE_EC_FAN_OWN_VEC_SIGN(fan, i),
++			slope < 0 ? ITE_EC_FAN_OWN_VEC_NEGATIVE : 0);
++	}
++	pnp_write_hwm5_index(base, ITE_EC_FAN_TEMP_LIMIT(fan), conf->tmp_limit);
++
++	pnp_unset_and_set_hwm5_index(base, ITE_EC_BANK_SELECT,
++		ITE_EC_BANK_SELECT_MASK, ITE_EC_BANK_SELECT_BANK(0));
++
++	pnp_write_hwm5_index(base, ITE_EC_FAN_CTL_TARGET_ZONE(fan), 0);
++}
++
+ static void fan_smartconfig(const u16 base, const u8 fan,
+ 			    const enum ite_ec_fan_mode mode,
+ 			    const struct ite_ec_fan_smartconfig *const conf)
+@@ -181,6 +237,9 @@ static void fan_smartconfig(const u16 base, const u8 fan,
+ 		else
+ 			pwm_ctrl |= ITE_EC_FAN_CTL_PWM_DUTY(duty);
+ 	} else {
++		if (CONFIG(SUPERIO_ITE_ENV_CTRL_FAN_OWN_VECTORS))
++			set_own_vectors(base, fan, conf);
++
+ 		pwm_ctrl = ITE_EC_FAN_CTL_PWM_MODE_AUTOMATIC;
+ 		pwm_ctrl |= ITE_EC_FAN_CTL_TEMPIN(conf->tmpin);
+ 
+@@ -216,11 +275,20 @@ static void fan_smartconfig(const u16 base, const u8 fan,
+ 			delta_temp);
+ 	}
+ 
++	if (CONFIG(SUPERIO_ITE_ENV_CTRL_FAN_OWN_VECTORS))
++		pwm_ctrl |= ITE_EC_FAN_CTL_PWM_ACTIVE_HIGH;
++
+ 	pnp_write_hwm5_index(base, ITE_EC_FAN_CTL_PWM_CONTROL(fan), pwm_ctrl);
+ 	pnp_write_hwm5_index(base, ITE_EC_FAN_CTL_PWM_START(fan), pwm_start);
+ 	pnp_write_hwm5_index(base, ITE_EC_FAN_CTL_PWM_AUTO(fan), pwm_auto);
+ }
+ 
++/* The first reading takes a moment. Without one, the chip stops a fan in automatic mode. */
++static bool has_temperature(const u16 base, const u8 tmpin)
++{
++	return wait_ms(1000, (s8)pnp_read_hwm5_index(base, ITE_EC_TEMP_READING(tmpin)) > 0);
++}
++
+ static void enable_fan(const u16 base, const u8 fan,
+ 		       const struct ite_ec_fan_config *const conf)
+ {
+@@ -239,7 +307,13 @@ static void enable_fan(const u16 base, const u8 fan,
+ 		pnp_write_hwm5_index(base, ITE_EC_ADC_TEMP_EXTRA_CHANNEL_ENABLE, reg);
+ 	}
+ 
+-	if (conf->mode >= FAN_SMART_SOFTWARE) {
++	if (CONFIG(SUPERIO_ITE_ENV_CTRL_TSI) && conf->mode == FAN_SMART_AUTOMATIC &&
++	    !has_temperature(base, conf->smart.tmpin)) {
++		const struct ite_ec_fan_smartconfig full_speed = { .pwm_start = 100 };
++
++		printk(BIOS_ERR, "Fan %d: no temperature, running at full speed\n", fan);
++		fan_smartconfig(base, fan, FAN_SMART_SOFTWARE, &full_speed);
++	} else if (conf->mode >= FAN_SMART_SOFTWARE) {
+ 		fan_smartconfig(base, fan, conf->mode, &conf->smart);
+ 	} else {
+ 		reg = pnp_read_hwm5_index(base, ITE_EC_FAN_CTL_MODE);
+diff --git a/src/superio/ite/common/env_ctrl.h b/src/superio/ite/common/env_ctrl.h
+index d197b5d99a..81d4525864 100644
+--- a/src/superio/ite/common/env_ctrl.h
++++ b/src/superio/ite/common/env_ctrl.h
+@@ -91,11 +91,14 @@
+ #define   ITE_EC_FAN_CTL_ON(x)			(1 << ((x)-1))
+ 
+ #define ITE_EC_FAN_CTL_PWM_CONTROL(x)					\
+-	(((x) > 3 && CONFIG(SUPERIO_ITE_ENV_CTRL_5FANS))	\
++	(((x) > 3 && CONFIG(SUPERIO_ITE_ENV_CTRL_FAN_OWN_VECTORS)) \
++						? (0x7f + ((x)-4) * 0x28) \
++	: ((x) > 3 && CONFIG(SUPERIO_ITE_ENV_CTRL_5FANS))	\
+ 						? (0x1e + ((x)-4))	\
+ 						: (0x15 + ((x)-1))	\
+ 	)
+ #define   ITE_EC_FAN_PWM_CLSD_LOOP		(1 << 2)
++#define   ITE_EC_FAN_CTL_PWM_ACTIVE_HIGH	(1 << 6)
+ 
+ #if CONFIG(SUPERIO_ITE_ENV_CTRL_5FANS)
+ #define   ITE_EC_FAN_CTL_TEMPIN_MASK		(7 << 3)
+@@ -123,6 +126,8 @@
+ 			: (_p / 16);	\
+ 	  })
+ 
++#define ITE_EC_TEMP_READING(x)			(0x28 + (x))
++
+ #define ITE_EC_HIGH_TEMP_LIMIT(x)		(0x40 + ((x-1) * 2))
+ #define ITE_EC_LOW_TEMP_LIMIT(x)		(0x41 + ((x-1) * 2))
+ 
+@@ -145,6 +150,7 @@
+ #define ITE_EC_TMPIN_SRC_SEL(tmpin)		(0x1d + ((tmpin) - 1) / 2)
+ #define   ITE_EC_TMPIN_SRC_SEL_SHIFT(tmpin)	((((tmpin) - 1) % 2) * 4)
+ #define   ITE_EC_TMPIN_SRC_SEL_MASK		0xf
++#define   ITE_EC_TMPIN_SRC_SMBUS		0x2
+ #define   ITE_EC_TMPIN_SRC_PECI0		0x4	/* PECI client 0x30, domain 0 */
+ 
+ /* Matches length of ITE_EC_TMPIN_CNT */
+@@ -212,7 +218,11 @@ static const u8 ITE_EC_TEMP_ADJUST[] = { 0x56, 0x57, 0x59 };
+ /* Common for ITE_EC_FAN_CTL_DELTA_TEMP */
+ #define   ITE_EC_FAN_CTL_DELTA_TEMP_INTRVL(c)	((c) & 0x1f)
+ #define   ITE_EC_FAN_CTL_FULL_AT_THRML_LMT(x)   (((x) & 0x1) << 6)
+-#define ITE_EC_FAN_CTL_TARGET_ZONE(x)		(0x66 + ((x)-1) * 8)
++#define ITE_EC_FAN_CTL_TARGET_ZONE(x)					\
++	(((x) == 5 && CONFIG(SUPERIO_ITE_ENV_CTRL_5FANS))	\
++						? (0xa6)		\
++						: (0x66 + ((x)-1) * 8)	\
++	)
+ #define   ITE_EC_FAN_CTL_TARGET_ZONE_MASK	0x0f
+ 
+ #define ITE_EC_FAN_VEC_CTL_LIMIT_START(x)	(0x90 + (x) * 4)
+@@ -226,6 +236,15 @@ static const u8 ITE_EC_TEMP_ADJUST[] = { 0x56, 0x57, 0x59 };
+ #define ITE_EC_FAN_VEC_CTL_DELTA_FANOUT(x)	(((x) & 0x3) << 5)
+ #define ITE_EC_FAN_VEC_CTL_RANGE_SLOPESIGN(x)	(((x) & 0x1) << 7)
+ 
++/* Vectors that belong to one fan, in bank 2 */
++#define ITE_EC_FAN_OWN_VEC_START(fan, n)	(0x10 * (fan) + 4 * (n))
++#define ITE_EC_FAN_OWN_VEC_SLOPE(fan, n)	(0x11 + 0x10 * ((fan) - 1) + 4 * (n))
++#define   ITE_EC_FAN_OWN_VEC_ENABLE		(1 << 7)
++#define ITE_EC_FAN_OWN_VEC_TMPIN(fan, n)	(0x12 + 0x10 * ((fan) - 1) + 4 * (n))
++#define ITE_EC_FAN_OWN_VEC_SIGN(fan, n)		(0x13 + 0x10 * ((fan) - 1) + 4 * (n))
++#define   ITE_EC_FAN_OWN_VEC_NEGATIVE		(1 << 7)
++#define ITE_EC_FAN_TEMP_LIMIT(fan)		(0x1c + 0x10 * ((fan) - 1))
++
+ #define ITE_EC_EXTEMP_STATUS			0x88
+ #define   ITE_EC_EXTEMP_STATUS_HOST_BUSY	(1 << 0)
+ #define ITE_EC_EXTEMP_ADDRESS			0x89
+@@ -245,6 +264,24 @@ static const u8 ITE_EC_TEMP_ADJUST[] = { 0x56, 0x57, 0x59 };
+ #define   ITE_EC_EXTEMP_CTRL_SST_IDLE_HIGH	(1 << 1)
+ #define   ITE_EC_EXTEMP_CTRL_START		(1 << 0)
+ 
++/* SMBus host */
++#define ITE_EC_SMBUS_STATUS			0x98
++#define   ITE_EC_SMBUS_STATUS_DONE		(1 << 6)
++#define ITE_EC_SMBUS_ADDRESS			0x99
++#define   ITE_EC_SMBUS_READ			(1 << 0)
++#define ITE_EC_SMBUS_COMMAND			0x9c
++#define ITE_EC_SMBUS_DATA			0x9d
++#define ITE_EC_SMBUS_CONTROL			0x9e
++#define   ITE_EC_SMBUS_START			(3 << 0)
++#define   ITE_EC_SMBUS_POLL			(3 << 6)
++#define   ITE_EC_SMBUS_REPORTS_TO(tmpin)	((tmpin) << 4)
++
++/* SB-TSI, the temperature sensor of AMD CPUs */
++#define SBTSI_ADDRESS				(0x4c << 1)
++#define SBTSI_CPU_TEMP				0x01
++#define SBTSI_CONFIG				0x03
++#define   SBTSI_CONFIG_STOP			(1 << 6)
++
+ /* Standard PECI GetTemp */
+ #define PECI_CLIENT_ADDRESS			0x30
+ #define PECI_GETTEMP_COMMAND			0x01
+diff --git a/src/superio/ite/common/env_ctrl_chip.h b/src/superio/ite/common/env_ctrl_chip.h
+index 6d716bb845..391cb1d974 100644
+--- a/src/superio/ite/common/env_ctrl_chip.h
++++ b/src/superio/ite/common/env_ctrl_chip.h
+@@ -12,6 +12,7 @@
+ #endif
+ 
+ #define ITE_EC_FAN_VECTOR_CNT	2 /* A, B */
++#define ITE_EC_FAN_OWN_VECTOR_CNT	3
+ 
+ /* Supported thermal mode on TMPINx */
+ enum ite_ec_thermal_mode {
+@@ -19,6 +20,7 @@ enum ite_ec_thermal_mode {
+ 	THERMAL_DIODE,
+ 	THERMAL_RESISTOR,
+ 	THERMAL_PECI,
++	THERMAL_TSI,	/* AMD CPU */
+ };
+ 
+ struct ite_ec_thermal_config {
+@@ -64,6 +66,16 @@ struct ite_ec_fan_smartconfig {
+ 	u8 slope;	/* increase duty cycle by `slope`%/°C		*/
+ 	u8 clsd_loop;	/* tachometer closed-loop mode enable		*/
+ 	u16 rpm_start;	/* start at this RPM (clsd_loop = 1)		*/
++
++	/*
++	 * Above its start temperature (°C), each vector adds its slope (1/8 PWM step
++	 * per °C) to that of the ones before it.
++	 */
++	struct {
++		u8 tmp_start;
++		s8 slope;
++	} vector[ITE_EC_FAN_OWN_VECTOR_CNT];
++	u8 tmp_limit;	/* 100% duty cycle above, even without vectors	*/
+ };
+ 
+ struct ite_ec_fan_config {
+diff --git a/src/superio/ite/it8688e/Kconfig b/src/superio/ite/it8688e/Kconfig
+new file mode 100644
+index 0000000000..69527f1720
+--- /dev/null
++++ b/src/superio/ite/it8688e/Kconfig
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config SUPERIO_ITE_IT8688E
++	bool
++	select SUPERIO_ITE_COMMON_PRE_RAM
++	select SUPERIO_ITE_COMMON_GPIO_PRE_RAM
++	select SUPERIO_ITE_ENV_CTRL
++	select SUPERIO_ITE_ENV_CTRL_BANK_SEL
++	select SUPERIO_ITE_ENV_CTRL_PWM_FREQ2
++	select SUPERIO_ITE_ENV_CTRL_5FANS
++	select SUPERIO_ITE_ENV_CTRL_7BIT_SLOPE_REG
++	select SUPERIO_ITE_ENV_CTRL_8BIT_PWM
++	select SUPERIO_ITE_ENV_CTRL_FAN_OWN_VECTORS
++	select SUPERIO_ITE_ENV_CTRL_TMPIN_SRC_SEL
++	select SUPERIO_ITE_ENV_CTRL_TSI
++
++if SUPERIO_ITE_IT8688E
++
++config SUPERIO_ITE_COMMON_NUM_GPIO_SETS
++	default 6
++
++endif
+diff --git a/src/superio/ite/it8688e/Makefile.mk b/src/superio/ite/it8688e/Makefile.mk
+new file mode 100644
+index 0000000000..dce26fab10
+--- /dev/null
++++ b/src/superio/ite/it8688e/Makefile.mk
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++ramstage-$(CONFIG_SUPERIO_ITE_IT8688E) += superio.c
+diff --git a/src/superio/ite/it8688e/chip.h b/src/superio/ite/it8688e/chip.h
+new file mode 100644
+index 0000000000..935bf2f757
+--- /dev/null
++++ b/src/superio/ite/it8688e/chip.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#ifndef SUPERIO_ITE_IT8688E_CHIP_H
++#define SUPERIO_ITE_IT8688E_CHIP_H
++
++#include <superio/ite/common/env_ctrl_chip.h>
++
++struct superio_ite_it8688e_config {
++	struct ite_ec_config ec;
++};
++
++#endif /* SUPERIO_ITE_IT8688E_CHIP_H */
+diff --git a/src/superio/ite/it8688e/it8688e.h b/src/superio/ite/it8688e/it8688e.h
+new file mode 100644
+index 0000000000..76d7c38d3f
+--- /dev/null
++++ b/src/superio/ite/it8688e/it8688e.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#ifndef SUPERIO_ITE_IT8688E_H
++#define SUPERIO_ITE_IT8688E_H
++
++#define IT8688E_SP1  0x01 /* Com1 */
++#define IT8688E_SP2  0x02 /* Com2 */
++#define IT8688E_EC   0x04 /* Environment controller */
++#define IT8688E_KBCK 0x05 /* PS/2 keyboard */
++#define IT8688E_KBCM 0x06 /* PS/2 mouse */
++#define IT8688E_GPIO 0x07 /* GPIO */
++#define IT8688E_CIR  0x0A /* CIR */
++
++#endif /* SUPERIO_ITE_IT8688E_H */
+diff --git a/src/superio/ite/it8688e/superio.c b/src/superio/ite/it8688e/superio.c
+new file mode 100644
+index 0000000000..d3d847186f
+--- /dev/null
++++ b/src/superio/ite/it8688e/superio.c
+@@ -0,0 +1,72 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include <device/device.h>
++#include <device/pnp.h>
++#include <pc80/keyboard.h>
++#include <superio/conf_mode.h>
++#include <superio/hwm5_conf.h>
++#include <superio/ite/common/env_ctrl.h>
++
++#include "chip.h"
++#include "it8688e.h"
++
++/* The vendor firmware sets this fan control register, which has no public description. */
++#define IT8688E_EC_FAN_77	0x77
++#define   IT8688E_EC_FAN_77_VENDOR	0x2e
++
++static void it8688e_init(struct device *dev)
++{
++	const struct superio_ite_it8688e_config *conf = dev->chip_info;
++	const struct resource *res;
++
++	if (!dev->enabled)
++		return;
++
++	switch (dev->path.pnp.device) {
++	case IT8688E_EC:
++		res = probe_resource(dev, PNP_IDX_IO0);
++		if (!conf || !res)
++			break;
++		pnp_write_hwm5_index(res->base, IT8688E_EC_FAN_77, IT8688E_EC_FAN_77_VENDOR);
++		ite_ec_init(res->base, &conf->ec);
++		break;
++	case IT8688E_KBCK:
++		pc_keyboard_init(NO_AUX_DEVICE);
++		break;
++	default:
++		break;
++	}
++}
++
++static struct device_operations ops = {
++	.read_resources   = pnp_read_resources,
++	.set_resources    = pnp_set_resources,
++	.enable_resources = pnp_enable_resources,
++	.enable           = pnp_alt_enable,
++	.init             = it8688e_init,
++	.ops_pnp_mode     = &pnp_conf_mode_870155_aa,
++};
++
++static struct pnp_info pnp_dev_info[] = {
++	{ NULL, IT8688E_SP1, PNP_IO0 | PNP_IRQ0 | PNP_MSC0 | PNP_MSC1 | PNP_MSC2, 0x0ff8, },
++	{ NULL, IT8688E_SP2, PNP_IO0 | PNP_IRQ0 | PNP_MSC0 | PNP_MSC1 | PNP_MSC2, 0x0ff8, },
++	{ NULL, IT8688E_EC, PNP_IO0 | PNP_IO1 | PNP_IRQ0 | PNP_MSC0 | PNP_MSC1 | PNP_MSC2 |
++			    PNP_MSC3 | PNP_MSC4 | PNP_MSC5 | PNP_MSC6 | PNP_MSCA | PNP_MSCB |
++			    PNP_MSCD, 0x0ff0, 0x0ff0, },
++	{ NULL, IT8688E_KBCK, PNP_IO0 | PNP_IO1 | PNP_IRQ0 | PNP_MSC0, 0x0fff, 0x0fff, },
++	{ NULL, IT8688E_KBCM, PNP_IRQ0 | PNP_MSC0, },
++	{ NULL, IT8688E_GPIO, PNP_IO0 | PNP_IO1 | PNP_IRQ0 | PNP_MSC0 | PNP_MSC1 | PNP_MSC2 |
++			      PNP_MSC3 | PNP_MSC4 | PNP_MSC5 | PNP_MSC6 | PNP_MSC7 |
++			      PNP_MSC8 | PNP_MSC9 | PNP_MSCA | PNP_MSCB, 0x0ff8, 0x0ff8, },
++	{ NULL, IT8688E_CIR, PNP_IO0 | PNP_IRQ0 | PNP_MSC0, 0x0ff8, },
++};
++
++static void enable_dev(struct device *dev)
++{
++	pnp_enable_devices(dev, &ops, ARRAY_SIZE(pnp_dev_info), pnp_dev_info);
++}
++
++struct chip_operations superio_ite_it8688e_ops = {
++	.name = "ITE IT8688E Super I/O",
++	.enable_dev = enable_dev,
++};

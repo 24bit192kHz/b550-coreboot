@@ -64,15 +64,37 @@ def ghz(cmd):
 def link(d): return f"{rd(d + '/current_link_speed').split(' ')[0]} GT/s x{rd(d + '/current_link_width')}"
 # not compared: the ACPI thermal zones of the stock BIOS always say 16.8 C, whatever the temperature is
 NOT_COMPARED = {'acpitz': 'a constant 16.8 C in the stock BIOS, not a measurement'}
+def boot_times():
+    """seconds per phase. Firmware and boot loader: the CPU's time stamp counter starts at the reset, Linux' clock when the kernel starts; the difference is
+    the time before Linux. systemd's own number needs a table that only some firmware has."""
+    o = sh('systemd-analyze').split('\n')[0]; sec = lambda m, s, ms: int(m or 0) * 60 + float(s or 0) + float(ms or 0) / 1000
+    r = {k: round(sec(*v), 2) for *v, k in re.findall(r'(?:(\d+)min )?(?:([\d.]+)s|(\d+)ms) \((\w+)\)', o)}
+    if not r: return r
+    mhz = re.findall(r'tsc: (?:Refined TSC clocksource calibration|Detected): ?([\d.]+) MHz', sh('journalctl -k -b -o cat --no-pager'))
+    with tempfile.TemporaryDirectory(dir='/dev/shm') as d:
+        open(d + '/t.c', 'w').write('#include <stdio.h>\n#include <time.h>\n#include <x86intrin.h>\nint main(){struct timespec t;unsigned long c=__rdtsc();clock_gettime(CLOCK_BOOTTIME,&t);printf("%lu %.3f\\n",c,t.tv_sec+t.tv_nsec/1e9);}')
+        sh(f'gcc -O2 -o {d}/t {d}/t.c'); c = sh(f'{d}/t').split()
+    before = {'before_linux': round(int(c[0]) / float(mhz[-1]) / 1e6 - float(c[1]), 2)} if mhz and len(c) == 2 else {}
+    return before | {k: v for k, v in r.items() if k not in ('firmware', 'loader')}
 def run(out, net):
     r = {'bios': rd('/sys/class/dmi/id/bios_vendor'), 'bios_version': rd('/sys/class/dmi/id/bios_version'), 'time': time.strftime('%F %T'), 'kernel': os.uname().release, 'cmdline': rd('/proc/cmdline')}
+    for _ in range(60):
+        if boot_times(): break
+        time.sleep(2)
+    r['boot'] = boot_times()
+    r['system'] = {'loader': 'GRUB' if r['cmdline'].startswith('BOOT_IMAGE=') else 'other', 'root': sh('findmnt -no FSTYPE /').strip(),
+                   'limine': [x for x in ('/boot/limine.conf', '/boot/EFI/limine', '/usr/bin/limine') if os.path.exists(x)], 'snapshots': os.path.exists('/usr/bin/snapper')}
     # drives: serial number -> size, way in, read test
     D = r['drives'] = {}
     def disk(n, b):
         p = os.path.realpath(b); ser = rd(b + '/device/serial') or sh(f'udevadm info -q property -n /dev/{n} | sed -n s/^ID_SERIAL_SHORT=//p').strip()
-        o = sh(f'dd if=/dev/{n} of=/dev/null bs=1M count=1024 iflag=direct 2>&1', 60); m = re.search(r', ([\d.]+) (G|M|k)B/s', o)
+        # NVMe: the best of eight places, twice. One place alone says more about the drive than about the BIOS: its first gigabyte read 2200 to 3300 MB/s
+        # under the stock BIOS alone (2026-12-24), and the system runs from one of the drives and may be reading at the same moment.
+        size = int(rd(b + '/size')) // 2048; at = [size * i // 8 for i in range(8)] * 2 if n.startswith('nvme') else [0]
+        m = [x for k in at if (x := re.search(r', ([\d.]+) (G|M|k)B/s', sh(f'dd if=/dev/{n} of=/dev/null bs=1M count={256 if len(at) > 1 else 1024} skip={k} iflag=direct 2>&1', 60)))]
+        speed = max((float(x[1]) * {'G': 1000, 'M': 1, 'k': .001}[x[2]] for x in m), default=0)
         D[hashlib.sha256(ser.encode()).hexdigest()[:12]] = {'name': n, 'model': rd(b + '/device/model'), 'sectors': int(rd(b + '/size')), 'path': '/'.join(x for x in p.split('/') if re.fullmatch(r'0000:.*|ata\d+|\d-[\d.]+', x)),
-            'read_MB_s': round(float(m[1]) * {'G': 1000, 'M': 1, 'k': .001}[m[2]]) if m else 0}
+            'read_MB_s': round(speed)}
     for b in sorted(glob.glob('/sys/block/*')):
         if '/pci0000' in os.path.realpath(b): disk(os.path.basename(b), b)
     # PCI devices and links
@@ -90,6 +112,7 @@ def run(out, net):
             for k, c in (('receive_Mb_s', b'G'), ('send_Mb_s', b'P')):
                 try: N[k] = rate(h, int(p), c)
                 except OSError as e: N[k] = 0; N['error'] = str(e)
+        N['wol'] = (re.search(r'^\s*Wake-on: (\w+)', sh(f'ethtool {n}'), re.M) or [0, '?'])[1]
         N['errors'] = sum(int(rd(f'/sys/class/net/{n}/statistics/{k}', '0')) for k in ('rx_errors', 'tx_errors', 'tx_carrier_errors'))
     # graphics
     q = sh('nvidia-smi --query-gpu=name,driver_version,memory.total,pcie.link.gen.max,pcie.link.width.max,temperature.gpu --format=csv,noheader', 60).strip()
@@ -115,6 +138,8 @@ def run(out, net):
     H = r['sensors'] = {}
     for h in sorted(glob.glob('/sys/class/hwmon/hwmon*')):
         k = re.sub(r'_\d+$|_0_500:00', '', rd(h + '/name')); H.setdefault(k, {}); H[k] |= {f'{os.path.basename(x)}': int(rd(x, '0') or 0) for x in glob.glob(h + '/fan*_input') + glob.glob(h + '/temp*_input')}
+    s = next((h for h in glob.glob('/sys/class/hwmon/hwmon*') if rd(h + '/name').startswith('it8688')), '')
+    r['pump_rpm'] = int(rd(s + '/fan5_input', '0') or 0); r['fan_control'] = {os.path.basename(x): rd(x) for x in sorted(glob.glob(s + '/pwm[1-5]_enable'))} if s else {}
     # kernel errors: numbers, addresses and times taken out
     norm = lambda s: re.sub(r'\b(0x)?[0-9a-f]*\d[0-9a-f]*\b', '#', re.sub(r'^\[[^\]]*\] ', '', s))
     r['errors'] = sorted({norm(l) for l in sh('journalctl -k -b -p err -o cat --no-pager').splitlines() if l.strip() and '/vendor/' not in l and 'cgroup' not in l}); r['warnings'] = sorted({norm(l) for l in sh('journalctl -k -b -p warning..warning -o cat --no-pager').splitlines() if l.strip()})
@@ -144,6 +169,14 @@ def compare(b, n, fast, notes):
         f = {k: x for k, x in v.items() if k.startswith('fan') and x > 0}; m = n['sensors'].get(s); ok = m is not None and all(.5 * x < m.get(k, 0) < 2 * x for k, x in f.items()); t(f'sensor {s}' + (' and fans' if f else ''), ok, 'missing' if m is None else {k: m.get(k) for k in f} or 'there', f or 'there')
     new = [e for e in n['errors'] if e not in b['errors']]; t('new kernel errors', not new, new or 'none', 'none')
     fu = [u for u in n['failed_units'] if u not in b['failed_units']]; t('failed services', not fu, fu or 'none', 'none')
+    if 'boot' in n:                 # runs made before 2026-12-24 do not have these
+        s = n['system']; t('started by GRUB, root on btrfs, no Limine, no snapshots', s == {'loader': 'GRUB', 'root': 'btrfs', 'limine': [], 'snapshots': False}, s)
+        t('water pump', n['pump_rpm'] > 2000, f"{n['pump_rpm']} rpm", 'above 2000 rpm')
+        t('Wake on LAN is on', 'g' in n['network'].get('wol', ''), n['network'].get('wol'), 'g')
+        if b.get('fan_control'): t('fan control', n['fan_control'] == b['fan_control'], n['fan_control'], b['fan_control'])
+        f = lambda x: ', '.join(f'{k} {v}' for k, v in x.items()) + f' = {sum(x.values()):.1f} s'
+        if 'before_linux' in b.get('boot', {}): t('start time', 'before_linux' in n['boot'] and sum(n['boot'].values()) <= sum(b['boot'].values()), f(n['boot']), f(b['boot']))
+        else: print('      start time: ' + f(n['boot']))
     for k in ('restart', 'poweroff'): t(k, notes.get(k) == 'ok', notes.get(k, 'not tested'), 'ok')
     if fast:
         for k, v in b['pci'].items():

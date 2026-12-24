@@ -1,0 +1,216 @@
+From 27d4cacaf7177b64f2044f0de29ad424fbe71d14 Mon Sep 17 00:00:00 2001
+From: alex <todadzealexi19@proton.me>
+Date: Thu, 17 Dec 2026 15:09:09 +0100
+Subject: [PATCH 02/21] soc/amd/vermeer: Define the Data Fabric layout
+
+Add a board-selected Vermeer SoC and build the common Data Fabric
+and MMCONFIG helpers for it. Keep the register definitions local to
+Vermeer so other SoCs can evolve independently.
+
+The PCI configuration map on a Ryzen 9 5950X reads 0xff000043 for
+buses 0 through 255. Bits 13:4 identify the I/O master as 4.
+
+TEST=Compile the Data Fabric helpers for a local Vermeer test
+configuration and the domain and root complex objects for
+STARLABS_STARBOOK_CEZANNE.
+
+Change-Id: Iea505c11068b1de6b90fb62d5c60d1359d1ca1d7
+Link: https://gitlab.com/Scada04/coreboot-msi-ms7b86/-/commit/c30350836db0152da9e1489e1c7de071ee2c6d4c
+Signed-off-by: alex <todadzealexi19@proton.me>
+Co-authored-by: Fabian Druschke <fdruschke@outlook.com>
+Signed-off-by: Fabian Druschke <fdruschke@outlook.com>
+---
+ src/soc/amd/vermeer/Kconfig                   |  25 +++++
+ src/soc/amd/vermeer/Makefile.mk               |   7 ++
+ src/soc/amd/vermeer/chip.h                    |   9 ++
+ src/soc/amd/vermeer/include/soc/data_fabric.h | 103 ++++++++++++++++++
+ src/soc/amd/vermeer/include/soc/pci_devs.h    |   8 ++
+ 5 files changed, 152 insertions(+)
+ create mode 100644 src/soc/amd/vermeer/Kconfig
+ create mode 100644 src/soc/amd/vermeer/Makefile.mk
+ create mode 100644 src/soc/amd/vermeer/chip.h
+ create mode 100644 src/soc/amd/vermeer/include/soc/data_fabric.h
+ create mode 100644 src/soc/amd/vermeer/include/soc/pci_devs.h
+
+diff --git a/src/soc/amd/vermeer/Kconfig b/src/soc/amd/vermeer/Kconfig
+new file mode 100644
+index 0000000000..9066c17194
+--- /dev/null
++++ b/src/soc/amd/vermeer/Kconfig
+@@ -0,0 +1,25 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config SOC_AMD_VERMEER
++	bool
++	select ARCH_X86
++	select DRAM_SUPPORT_DDR4
++	select SOC_AMD_COMMON
++	select SOC_AMD_COMMON_BLOCK_DATA_FABRIC
++	select SOC_AMD_COMMON_BLOCK_PCI_MMCONF
++	select SSE2
++	help
++	  AMD Ryzen 5000 desktop processors (Vermeer, Family 19h Model 21h).
++
++if SOC_AMD_VERMEER
++
++config ECAM_MMCONF_BASE_ADDRESS
++	default 0xf8000000
++
++config ECAM_MMCONF_BUS_NUMBER
++	default 64
++
++config MAX_CPUS
++	default 32
++
++endif # SOC_AMD_VERMEER
+diff --git a/src/soc/amd/vermeer/Makefile.mk b/src/soc/amd/vermeer/Makefile.mk
+new file mode 100644
+index 0000000000..9f7c3c8c33
+--- /dev/null
++++ b/src/soc/amd/vermeer/Makefile.mk
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: BSD-3-Clause
++
++ifeq ($(CONFIG_SOC_AMD_VERMEER),y)
++
++CPPFLAGS_common += -I$(src)/soc/amd/vermeer/include
++
++endif
+diff --git a/src/soc/amd/vermeer/chip.h b/src/soc/amd/vermeer/chip.h
+new file mode 100644
+index 0000000000..bcfec14740
+--- /dev/null
++++ b/src/soc/amd/vermeer/chip.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef VERMEER_CHIP_H
++#define VERMEER_CHIP_H
++
++struct soc_amd_vermeer_config {
++};
++
++#endif /* VERMEER_CHIP_H */
+diff --git a/src/soc/amd/vermeer/include/soc/data_fabric.h b/src/soc/amd/vermeer/include/soc/data_fabric.h
+new file mode 100644
+index 0000000000..12d261a185
+--- /dev/null
++++ b/src/soc/amd/vermeer/include/soc/data_fabric.h
+@@ -0,0 +1,103 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef AMD_VERMEER_DATA_FABRIC_H
++#define AMD_VERMEER_DATA_FABRIC_H
++
++#include <amdblocks/data_fabric_defs.h>
++#include <types.h>
++
++#define IOMS0_FABRIC_ID			4
++
++#define DF_PCI_CFG_MAP0			DF_REG_ID(0, 0xa0)
++
++#define DF_PCI_CFG_MAP_COUNT		8
++
++#define DF_PCI_CFG_MAP(reg)		(DF_PCI_CFG_MAP0 + (reg) * sizeof(uint32_t))
++
++union df_pci_cfg_map {
++	struct {
++		uint32_t re		:  1; /* [ 0.. 0] */
++		uint32_t we		:  1; /* [ 1.. 1] */
++		uint32_t reserved_2_3	:  2; /* [ 2.. 3] */
++		uint32_t dst_fabric_id	: 10; /* [ 4..13] */
++		uint32_t reserved_14_15	:  2; /* [14..15] */
++		uint32_t bus_num_base	:  8; /* [16..23] */
++		uint32_t bus_num_limit	:  8; /* [24..31] */
++	};
++	uint32_t raw;
++};
++
++#define DF_IO_BASE0			DF_REG_ID(0, 0xc0)
++#define DF_IO_LIMIT0			DF_REG_ID(0, 0xc4)
++
++#define DF_IO_REG_COUNT			8
++
++#define DF_IO_REG_OFFSET(instance)	((instance) * 2 * sizeof(uint32_t))
++#define DF_IO_BASE(reg)			(DF_IO_BASE0 + DF_IO_REG_OFFSET(reg))
++#define DF_IO_LIMIT(reg)		(DF_IO_LIMIT0 + DF_IO_REG_OFFSET(reg))
++
++union df_io_base {
++	struct {
++		uint32_t re		:  1; /* [ 0.. 0] */
++		uint32_t we		:  1; /* [ 1.. 1] */
++		uint32_t reserved_2_4	:  3; /* [ 2.. 4] */
++		uint32_t ie		:  1; /* [ 5.. 5] */
++		uint32_t reserved_6_11	:  6; /* [ 6..11] */
++		uint32_t io_base	: 13; /* [12..24] */
++		uint32_t reserved_25_31	:  7; /* [25..31] */
++	};
++	uint32_t raw;
++};
++
++union df_io_limit {
++	struct {
++		uint32_t dst_fabric_id	: 10; /* [ 0.. 9] */
++		uint32_t reserved_10_11	:  2; /* [10..11] */
++		uint32_t io_limit	: 13; /* [12..24] */
++		uint32_t reserved_25_31	:  7; /* [25..31] */
++	};
++	uint32_t raw;
++};
++
++#define DF_IO_ADDR_SHIFT		12
++
++#define DF_MMIO_BASE0			DF_REG_ID(0, 0x200)
++#define DF_MMIO_LIMIT0			DF_REG_ID(0, 0x204)
++#define   DF_MMIO_SHIFT			16
++#define DF_MMIO_CTRL0			DF_REG_ID(0, 0x208)
++
++#define DF_MMIO_REG_SET_SIZE		4
++#define DF_MMIO_REG_SET_COUNT		8
++
++union df_mmio_control {
++	struct {
++		uint32_t re		:  1; /* [ 0.. 0] */
++		uint32_t we		:  1; /* [ 1.. 1] */
++		uint32_t reserved_2_3	:  2; /* [ 2.. 3] */
++		uint32_t dst_fabric_id	: 10; /* [ 4..13] */
++		uint32_t reserved_14_15	:  2; /* [14..15] */
++		uint32_t np		:  1; /* [16..16] */
++		uint32_t reserved_17_31	: 15; /* [17..31] */
++	};
++	uint32_t raw;
++};
++
++#define DF_FICAA_BIOS			DF_REG_ID(4, 0x5C)
++#define DF_FICAD_LO			DF_REG_ID(4, 0x98)
++#define DF_FICAD_HI			DF_REG_ID(4, 0x9C)
++
++union df_ficaa {
++	struct {
++		uint32_t cfg_inst_acc_en : 1; /* [ 0.. 0] */
++		uint32_t reserved_1	: 1; /* [ 1.. 1] */
++		uint32_t reg_num         : 9; /* [10.. 2] */
++		uint32_t func_num        : 3; /* [13..11] */
++		uint32_t b64_en          : 1; /* [14..14] */
++		uint32_t reserved_15	: 1; /* [15..15] */
++		uint32_t inst_id         : 8; /* [23..16] */
++		uint32_t reserved_24_31	: 8; /* [31..24] */
++	};
++	uint32_t raw;
++};
++
++#endif /* AMD_VERMEER_DATA_FABRIC_H */
+diff --git a/src/soc/amd/vermeer/include/soc/pci_devs.h b/src/soc/amd/vermeer/include/soc/pci_devs.h
+new file mode 100644
+index 0000000000..d6ede84c34
+--- /dev/null
++++ b/src/soc/amd/vermeer/include/soc/pci_devs.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef AMD_VERMEER_PCI_DEVS_H
++#define AMD_VERMEER_PCI_DEVS_H
++
++#define DF_DEV			0x18
++
++#endif /* AMD_VERMEER_PCI_DEVS_H */

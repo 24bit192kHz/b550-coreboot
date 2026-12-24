@@ -6,25 +6,27 @@ It is installed next to the stock BIOS, not over it. The stock BIOS stays the de
 A command in Linux starts coreboot once; the reset button always starts the stock BIOS.
 So a bad build costs a reset, not a chip.
 
-## State
-
-Tested on one board with one CPU: 102 starts, and the last 28 all reached Linux.
-Linux does everything it does under the stock BIOS, at the same speeds.
+## Overview (2026-12-24)
 
 | | Stock F20c | coreboot |
 |---|---|---|
-| M.2 slot of the CPU | Gen4 x4, 3200 MB/s | the same |
-| Link to the chipset | Gen3 x4 | the same |
-| Graphics card (RTX 3080 Ti) | Gen4 x16, 16 GB BAR | the same |
-| RAM | DDR4-3200, XMP | the same |
-| Boost, one core / all cores | 5.0 / 4.4 GHz | the same, all cores only with the CPU tuning option |
-| Network, USB, SATA, sound, fans, sensors | work | work |
-| Restart, power off, cold start | work | work |
-| Firmware time until the boot loader | 13.9 s | 12.3 s |
+| Reset to the Linux kernel | 8.3 s | **1.8 s** |
+| Reset to the desktop | 13.4 s | **7.0 s** |
+| Drives, network, USB, sound, RAM 3200, boost, fans, sensors | work | the same |
+| PCIe speeds, 16 GB BAR of the graphics card | full | the same |
+| Restart | works | works |
+| Power off, cold start | work | worked with the first port, not tried yet with the new one |
 
-Not done: S3 sleep (s2idle works), TPM, Secure Boot, SATA drives in the CPU's M.2 slot,
-saved UEFI settings. The firmware's picture appears on one monitor only, the one the graphics card's driver picks. Not tried: Windows, other CPUs, `always` mode on the real board.
-Power off and cold start were each tested only a few times.
+**Done:** a new, small port in the style of coreboot's own AMD boards ([patches/new-port](patches/new-port), 4100 lines plus tests, no replayed vendor tables).
+It passes all 52 checks of `tools/score.py` against the stock BIOS. It replaces the first port (25,200 lines), which `build.sh` still builds.
+
+**Next:** AMD firmware taken from Gigabyte's official file ([docs/blobs.md](docs/blobs.md)), the port split into patches of at most 300 lines for coreboot, 10 passes in a row.
+
+**Later:** settings from Linux, own kernel, tuning.
+
+**Not possible or not worth it:** S3 sleep, much less than 1.8 s to the kernel, a firmware picture without the graphics card's own driver.
+
+Not done: TPM, Secure Boot. Not tried: Windows, other CPUs.
 
 Other CPUs start without the power management part, which checks for a 5950X (B2).
 They stay at a low clock. See [docs/porting.md](docs/porting.md).

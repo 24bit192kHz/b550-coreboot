@@ -1,0 +1,149 @@
+From d3c1d1bd49fbe606733e0a15e9a9bdaa81e31ede Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 10:13:39 +0300
+Subject: [PATCH 21/21] WIP: hide the chipset's unused PCIe ports
+
+---
+ src/drivers/amd/promontory19/promontory19.c | 97 +++++++++++++++++++++
+ src/include/device/pci_ids.h                |  1 +
+ 2 files changed, 98 insertions(+)
+
+diff --git a/src/drivers/amd/promontory19/promontory19.c b/src/drivers/amd/promontory19/promontory19.c
+index aa3360a7b8..4db9a3d525 100644
+--- a/src/drivers/amd/promontory19/promontory19.c
++++ b/src/drivers/amd/promontory19/promontory19.c
+@@ -13,7 +13,10 @@
+ #include <device/device.h>
+ #include <device/mmio.h>
+ #include <device/pci.h>
++#include <device/pci_def.h>
+ #include <device/pci_ids.h>
++#include <device/pci_ops.h>
++#include <device/pciexp.h>
+ #include <timer.h>
+ #include <types.h>
+ 
+@@ -45,6 +48,17 @@
+ 
+ #define TIMEOUT_MS			1000
+ 
++/* Without these bits the SATA controller and the PCIe ports disappear. */
++#define FUNCTION_ENABLE			0x0151
++#define  SATA_ENABLE			BIT(1)
++#define  PCIE_PORTS_ENABLE		BIT(2)
++/* One bit per PCIe port */
++#define PCIE_PORTS_OFF			0x041a
++#define PCIE_PORT_COUNT			10
++
++/* Address for the USB controller while the buses are scanned */
++#define EARLY_BAR			0xfd300000
++
+ #define FIRMWARE_SIGNATURE		0x5f54505f	/* "_PT_" */
+ #define CODE_RAM_SIZE			(128 * KiB)
+ #define CODE_RAM_BANK			(32 * KiB)
+@@ -160,6 +174,83 @@ static void promontory19_init(struct device *dev)
+ 	       dev_path(dev), ok ? "runs" : "failed", stopwatch_duration_msecs(&sw));
+ }
+ 
++/* Returns the ports with a device. A device that is still training its link gets time for it. */
++static uint16_t get_linked_ports(const struct bus *bus)
++{
++	uint16_t present, linked;
++	struct stopwatch sw;
++
++	stopwatch_init_msecs_expire(&sw, TIMEOUT_MS);
++	do {
++		present = 0;
++		linked = 0;
++		for (unsigned int i = 0; i < PCIE_PORT_COUNT; i++) {
++			const pci_devfn_t port = PCI_DEV(bus->secondary, i, 0);
++			const unsigned int cap = pci_s_find_capability(port, PCI_CAP_ID_PCIE);
++
++			if (!cap)
++				continue;
++			if (pci_s_read_config16(port, cap + PCI_EXP_SLTSTA) & PCI_EXP_SLTSTA_PDS)
++				present |= BIT(i);
++			if (pci_s_read_config16(port, cap + PCI_EXP_LNKSTA) & PCI_EXP_LNKSTA_DLLLA)
++				linked |= BIT(i);
++		}
++	} while (present & ~linked && !stopwatch_expired(&sw));
++
++	return linked;
++}
++
++/*
++ * The chipset has more PCIe ports than a board uses, and all of them are visible. Hide those
++ * without a device, else each of them would get a bus number. They stay hidden over a warm reset.
++ */
++static void hide_unused_ports(const struct bus *bus)
++{
++	const struct bus *const upstream = bus->dev->upstream;
++	struct device *const xhci = pcidev_path_behind(upstream, PCI_DEVFN(0, 0));
++	struct device *const root = upstream->dev;
++	const uint16_t linked = get_linked_ports(bus);
++	const uint16_t off = ~linked & (BIT(PCIE_PORT_COUNT) - 1);
++
++	if (!linked) {
++		printk(BIOS_WARNING, "%s: no PCIe port has a device\n", dev_path(bus->dev));
++		return;
++	}
++
++	pci_write_config32(root, PCI_MEMORY_BASE, EARLY_BAR | EARLY_BAR >> 16);
++	pci_write_config32(xhci, PCI_BASE_ADDRESS_0, EARLY_BAR);
++	pci_or_config16(root, PCI_COMMAND, PCI_COMMAND_MEMORY);
++	pci_or_config16(xhci, PCI_COMMAND, PCI_COMMAND_MEMORY);
++
++	const bool ok = write_chip(EARLY_BAR, FUNCTION_ENABLE, SATA_ENABLE | PCIE_PORTS_ENABLE) &&
++			write_chip(EARLY_BAR, PCIE_PORTS_OFF, off & 0xff) &&
++			write_chip(EARLY_BAR, PCIE_PORTS_OFF + 1, off >> 8);
++	printk(ok ? BIOS_INFO : BIOS_ERR, "%s: PCIe ports with a device: %03x%s\n",
++	       dev_path(bus->dev), linked, ok ? "" : ", can't hide the others");
++
++	pci_and_config16(xhci, PCI_COMMAND, ~PCI_COMMAND_MEMORY);
++	pci_and_config16(root, PCI_COMMAND, ~PCI_COMMAND_MEMORY);
++}
++
++static void scan_ports(struct bus *bus, unsigned int min_devfn, unsigned int max_devfn)
++{
++	hide_unused_ports(bus);
++	pciexp_scan_bus(bus, min_devfn, max_devfn);
++}
++
++static void promontory19_scan_bridge(struct device *dev)
++{
++	do_pci_scan_bridge(dev, scan_ports);
++}
++
++static struct device_operations promontory19_switch_ops = {
++	.read_resources		= pci_bus_read_resources,
++	.set_resources		= pci_dev_set_resources,
++	.enable_resources	= pci_bus_enable_resources,
++	.scan_bus		= promontory19_scan_bridge,
++	.reset_bus		= pci_bus_reset,
++};
++
+ static struct device_operations promontory19_ops = {
+ 	.read_resources		= pci_dev_read_resources,
+ 	.set_resources		= pci_dev_set_resources,
+@@ -178,3 +269,9 @@ static const struct pci_driver promontory19 __pci_driver = {
+ 	.vendor		= PCI_VID_AMD,
+ 	.devices	= pci_device_ids,
+ };
++
++static const struct pci_driver promontory19_switch __pci_driver = {
++	.ops		= &promontory19_switch_ops,
++	.vendor		= PCI_VID_AMD,
++	.device		= PCI_DID_AMD_B550_PCIE_UPSTREAM,
++};
+diff --git a/src/include/device/pci_ids.h b/src/include/device/pci_ids.h
+index 843336a396..0aa66ff70e 100644
+--- a/src/include/device/pci_ids.h
++++ b/src/include/device/pci_ids.h
+@@ -602,6 +602,7 @@
+ #define PCI_DID_AMD_FAM17H_MODELA0H_XHCI1			0x1504
+ #define PCI_DID_AMD_FAM17H_MODELA0H_XHCI2			0x1505
+ #define PCI_DID_AMD_B550_XHCI					0x43EE
++#define PCI_DID_AMD_B550_PCIE_UPSTREAM				0x43E9
+ #define PCI_DID_AMD_FAM17H_MODEL18H_DF0				0x15E8
+ #define PCI_DID_AMD_FAM17H_MODEL18H_DF1				0x15E9
+ #define PCI_DID_AMD_FAM17H_MODEL18H_DF2				0x15EA

@@ -1,0 +1,70 @@
+From 6ae66cae6ebc4a55a5cbf6f055ac7814636632ab Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 08:33:46 +0300
+Subject: [PATCH 18/21] WIP: PCI configuration window on every thread,
+ microcode before the core settings
+
+---
+ src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c | 4 +++-
+ src/soc/amd/vermeer/cpu.c                        | 7 +++++--
+ src/superio/ite/it8688e/superio.c                | 2 +-
+ 3 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c
+index 1e9a3758ba..eb1b064e4b 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c
+@@ -110,8 +110,10 @@ static void init_vrm(void *unused)
+ 	};
+ 
+ 	gpio_configure_pads(i2c_pads, ARRAY_SIZE(i2c_pads));
+-	if (set_up_controller())
++	if (set_up_controller()) {
+ 		printk(BIOS_ERR, "Can't set up the voltage controller\n");
++		select_page(PAGE_CPU);
++	}
+ 	gpio_configure_pads(smbus_pads, ARRAY_SIZE(smbus_pads));
+ }
+ 
+diff --git a/src/soc/amd/vermeer/cpu.c b/src/soc/amd/vermeer/cpu.c
+index 81b82d9218..b09046bc4a 100644
+--- a/src/soc/amd/vermeer/cpu.c
++++ b/src/soc/amd/vermeer/cpu.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
++#include <amdblocks/amd_pci_mmconf.h>
+ #include <amdblocks/cpu.h>
+ #include <amdblocks/msr_zen.h>
+ #include <cpu/amd/msr.h>
+@@ -95,12 +96,14 @@ static void vermeer_cpu_init(struct device *cpu)
+ 	msr_set(BU_CFG_MSR, COMBINE_CR0_CD);
+ 	wbinvd();
+ 
++	/* Every thread needs this, and the bootblock only did it for the first one. */
++	enable_pci_mmconf();
++	amd_cpu_init(cpu);
++
+ 	/* Threads that share a register set the same bits, so they need no lock. */
+ 	for (size_t i = 0; i < ARRAY_SIZE(core_settings); i++)
+ 		msr_unset_and_set(core_settings[i].msr, core_settings[i].clear,
+ 				  core_settings[i].set);
+-
+-	amd_cpu_init(cpu);
+ }
+ 
+ static struct device_operations cpu_dev_ops = {
+diff --git a/src/superio/ite/it8688e/superio.c b/src/superio/ite/it8688e/superio.c
+index d3d847186f..0404304e51 100644
+--- a/src/superio/ite/it8688e/superio.c
++++ b/src/superio/ite/it8688e/superio.c
+@@ -27,8 +27,8 @@ static void it8688e_init(struct device *dev)
+ 		res = probe_resource(dev, PNP_IDX_IO0);
+ 		if (!conf || !res)
+ 			break;
+-		pnp_write_hwm5_index(res->base, IT8688E_EC_FAN_77, IT8688E_EC_FAN_77_VENDOR);
+ 		ite_ec_init(res->base, &conf->ec);
++		pnp_write_hwm5_index(res->base, IT8688E_EC_FAN_77, IT8688E_EC_FAN_77_VENDOR);
+ 		break;
+ 	case IT8688E_KBCK:
+ 		pc_keyboard_init(NO_AUX_DEVICE);

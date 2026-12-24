@@ -1,0 +1,342 @@
+From aaa5eb7b67949db08c0f6ab82072a3b0b92b2128 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 08:11:49 +0300
+Subject: [PATCH 14/21] WIP: hide unused functions, SD controller, HDA ID, own
+ ACPI pins, PSP flash settings
+
+---
+ src/include/device/pci_ids.h                  |  1 +
+ .../b550_aorus_elite_v2/devicetree.cb         |  4 ++-
+ src/soc/amd/common/block/hda/hda.c            |  1 +
+ src/soc/amd/common/block/psp/psp_efs.c        |  3 +-
+ src/soc/amd/picasso/include/soc/aoac_defs.h   |  3 ++
+ src/soc/amd/vermeer/Makefile.mk               |  2 +-
+ src/soc/amd/vermeer/acpi/mmio.asl             | 26 +++++++++++++++++
+ src/soc/amd/vermeer/aoac.c                    | 24 ++++++++++++++++
+ src/soc/amd/vermeer/chip.c                    | 13 +++++++++
+ src/soc/amd/vermeer/chipset.cb                |  8 +++++-
+ src/soc/amd/vermeer/fch.c                     |  6 ++++
+ src/soc/amd/vermeer/include/soc/nbio.h        |  1 +
+ src/soc/amd/vermeer/nbio.c                    | 28 +++++++++++--------
+ 13 files changed, 104 insertions(+), 16 deletions(-)
+ create mode 100644 src/soc/amd/vermeer/acpi/mmio.asl
+ create mode 100644 src/soc/amd/vermeer/aoac.c
+
+diff --git a/src/include/device/pci_ids.h b/src/include/device/pci_ids.h
+index 67ab87158c..843336a396 100644
+--- a/src/include/device/pci_ids.h
++++ b/src/include/device/pci_ids.h
+@@ -593,6 +593,7 @@
+ #define PCI_DID_AMD_FAM17H_MODELA0H_PCIE_GPP_BUSABC		0x14B9
+ #define PCI_DID_AMD_FAM17H_ACP					0x15E2
+ #define PCI_DID_AMD_FAM17H_HDA1					0x15E3
++#define PCI_DID_AMD_FAM17H_MODEL71H_HDA				0x1487
+ #define PCI_DID_AMD_FAM17H_MODEL18H_XHCI0			0x15E0
+ #define PCI_DID_AMD_FAM17H_MODEL18H_XHCI1			0x15E1
+ #define PCI_DID_AMD_FAM17H_MODEL20H_XHCI0			0x15E5
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+index 744090fa81..0112e3d103 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+@@ -19,7 +19,9 @@ chip soc/amd/vermeer
+ 		device ref gpp_bridge_1_2 on end	# B550
+ 		device ref gpp_bridge_3_1 on end	# PCIEX16
+ 		device ref internal_bridge_8_1 on
+-			device ref xhci on end
++			device ref xhci on
++				subsystemid 0x1458 0x5007
++			end
+ 			device ref hda on
+ 				subsystemid 0x1458 0xa0cf
+ 			end
+diff --git a/src/soc/amd/common/block/hda/hda.c b/src/soc/amd/common/block/hda/hda.c
+index 437b56d7f9..491962b2e4 100644
+--- a/src/soc/amd/common/block/hda/hda.c
++++ b/src/soc/amd/common/block/hda/hda.c
+@@ -10,6 +10,7 @@ static const unsigned short pci_device_ids[] = {
+ 	PCI_DID_AMD_SB900_HDA,
+ 	PCI_DID_AMD_CZ_HDA,
+ 	PCI_DID_AMD_FAM17H_HDA1,
++	PCI_DID_AMD_FAM17H_MODEL71H_HDA,
+ 	0
+ };
+ 
+diff --git a/src/soc/amd/common/block/psp/psp_efs.c b/src/soc/amd/common/block/psp/psp_efs.c
+index c0b702468f..225aed5188 100644
+--- a/src/soc/amd/common/block/psp/psp_efs.c
++++ b/src/soc/amd/common/block/psp/psp_efs.c
+@@ -29,7 +29,8 @@ bool read_efs_spi_settings(uint8_t *mode, uint8_t *speed)
+ 			*mode = efs->spi_readmode_f17_mod_00_2f;
+ 			*speed = efs->spi_fastspeed_f17_mod_00_2f;
+ 			ret = true;
+-		} else if (CONFIG(SOC_AMD_CEZANNE) || CONFIG(SOC_AMD_MENDOCINO)) {
++		} else if (CONFIG(SOC_AMD_CEZANNE) || CONFIG(SOC_AMD_MENDOCINO) ||
++			   CONFIG(SOC_AMD_VERMEER)) {
+ 			*mode = efs->spi_readmode_f17_mod_30_3f;
+ 			*speed = efs->spi_fastspeed_f17_mod_30_3f;
+ 			ret = true;
+diff --git a/src/soc/amd/picasso/include/soc/aoac_defs.h b/src/soc/amd/picasso/include/soc/aoac_defs.h
+index 3787db2240..d940f8e54a 100644
+--- a/src/soc/amd/picasso/include/soc/aoac_defs.h
++++ b/src/soc/amd/picasso/include/soc/aoac_defs.h
+@@ -5,6 +5,8 @@
+ 
+ /* FCH AOAC device offsets for AOAC_DEV_D3_CTL/AOAC_DEV_D3_STATE */
+ #define FCH_AOAC_DEV_CLK_GEN		0
++#define FCH_AOAC_DEV_I2C0		5
++#define FCH_AOAC_DEV_I2C1		6
+ #define FCH_AOAC_DEV_I2C2		7
+ #define FCH_AOAC_DEV_I2C3		8
+ #define FCH_AOAC_DEV_I2C4		9
+@@ -12,6 +14,7 @@
+ #define FCH_AOAC_DEV_UART1		12
+ #define FCH_AOAC_DEV_UART2		16
+ #define FCH_AOAC_DEV_AMBA		17
++#define FCH_AOAC_DEV_SD			25
+ #define FCH_AOAC_DEV_UART3		26
+ #define FCH_AOAC_DEV_ESPI		27
+ #define FCH_AOAC_DEV_EMMC		28
+diff --git a/src/soc/amd/vermeer/Makefile.mk b/src/soc/amd/vermeer/Makefile.mk
+index 7494ed5ec3..9c3ab53eb7 100644
+--- a/src/soc/amd/vermeer/Makefile.mk
++++ b/src/soc/amd/vermeer/Makefile.mk
+@@ -3,7 +3,7 @@
+ ifeq ($(CONFIG_SOC_AMD_VERMEER),y)
+ 
+ # Beware that all-y also adds the compilation unit to verstage on PSP
+-all-y		+= ../picasso/aoac.c
++all-y		+= aoac.c
+ all-y		+= i2c.c
+ 
+ # all_x86-y adds the compilation unit to all stages that run on the x86 cores
+diff --git a/src/soc/amd/vermeer/acpi/mmio.asl b/src/soc/amd/vermeer/acpi/mmio.asl
+new file mode 100644
+index 0000000000..b61565e355
+--- /dev/null
++++ b/src/soc/amd/vermeer/acpi/mmio.asl
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <amdblocks/acpimmio_map.h>
++#include <soc/gpio.h>
++
++Device (GPIO)
++{
++	Name (_HID, GPIO_DEVICE_NAME)
++	Name (_CID, GPIO_DEVICE_NAME)
++	Name (_UID, 0)
++	Name (_DDN, GPIO_DEVICE_DESC)
++
++	Method (_CRS, 0) {
++		Local0 = ResourceTemplate() {
++			Interrupt (ResourceConsumer, Level, ActiveLow, Shared, , , IRQR) { 0 }
++			Memory32Fixed (ReadWrite, ACPIMMIO_GPIO0_BASE, 0x400)
++		}
++		CreateDWordField (Local0, IRQR._INT, IRQN)
++		If (PICM) {
++			IRQN = IGPI
++		} Else {
++			IRQN = PGPI
++		}
++		Return (Local0)
++	}
++}
+diff --git a/src/soc/amd/vermeer/aoac.c b/src/soc/amd/vermeer/aoac.c
+new file mode 100644
+index 0000000000..79b9637a08
+--- /dev/null
++++ b/src/soc/amd/vermeer/aoac.c
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <amdblocks/aoac.h>
++#include <soc/aoac_defs.h>
++#include <types.h>
++
++/* Devices that the early FCH setup switches on */
++static const unsigned int aoac_devs[] = {
++	FCH_AOAC_DEV_AMBA,
++	FCH_AOAC_DEV_I2C0,
++	FCH_AOAC_DEV_I2C1,
++	FCH_AOAC_DEV_I2C2,
++	FCH_AOAC_DEV_I2C3,
++	FCH_AOAC_DEV_ESPI,
++#if CONFIG(AMD_SOC_CONSOLE_UART)
++	FCH_AOAC_UART_FOR_CONSOLE,
++#endif
++};
++
++const unsigned int *soc_get_aoac_devices(size_t *num)
++{
++	*num = ARRAY_SIZE(aoac_devs);
++	return aoac_devs;
++}
+diff --git a/src/soc/amd/vermeer/chip.c b/src/soc/amd/vermeer/chip.c
+index 16d53230c6..0f2b3d674c 100644
+--- a/src/soc/amd/vermeer/chip.c
++++ b/src/soc/amd/vermeer/chip.c
+@@ -9,6 +9,7 @@
+ #include <cpu/amd/mtrr.h>
+ #include <device/device.h>
+ #include <device/pci.h>
++#include <device/pci_ops.h>
+ #include <soc/dxio.h>
+ #include <soc/nbio.h>
+ #include <soc/pci_windows.h>
+@@ -17,6 +18,8 @@
+ #include <types.h>
+ #include "chip.h"
+ 
++#define SUBSYSTEM_ID_W		0x4c
++
+ /* Arguments of SMC_MSG_USB_CONFIG: a register (SMN), a mask, a value and what it belongs to */
+ #define USB_PORT_DISABLE	0x16d80128
+ #define  USB2_PORTS(mask)	(mask)
+@@ -82,8 +85,18 @@ static void soc_init(void *chip_info)
+ 	fch_init(chip_info);
+ }
+ 
++/* The usual subsystem ID register of the internal devices is read-only. */
++static void set_subsystem_id(const struct device *dev)
++{
++	if (is_dev_enabled(dev) && dev->subsystem_vendor)
++		pci_write_config32(dev, SUBSYSTEM_ID_W,
++				   dev->subsystem_device << 16 | dev->subsystem_vendor);
++}
++
+ static void soc_final(void *chip_info)
+ {
++	set_subsystem_id(DEV_PTR(xhci));
++	set_subsystem_id(DEV_PTR(hda));
+ 	vermeer_speed_up_chipset_link();
+ 	vermeer_hide_unused_bridges();
+ }
+diff --git a/src/soc/amd/vermeer/chipset.cb b/src/soc/amd/vermeer/chipset.cb
+index bf669a2dfa..2c2b17c8ef 100644
+--- a/src/soc/amd/vermeer/chipset.cb
++++ b/src/soc/amd/vermeer/chipset.cb
+@@ -30,10 +30,15 @@ chip soc/amd/vermeer
+ 		device pci 04.1 alias gpp_bridge_4_1 off ops amd_external_pcie_gpp_ops end
+ 		device pci 05.0 on end # Dummy host bridge, do not disable
+ 		device pci 07.0 on end # Dummy host bridge, do not disable
+-		device pci 07.1 alias internal_bridge_7_1 on ops amd_internal_pcie_gpp_ops end
++		device pci 07.1 alias internal_bridge_7_1 on
++			ops amd_internal_pcie_gpp_ops
++			device pci 00.1 alias ntb off end
++			device pci 00.2 alias ptdma_0 off end
++		end
+ 		device pci 08.0 on end # Dummy host bridge, do not disable
+ 		device pci 08.1 alias internal_bridge_8_1 on
+ 			ops amd_internal_pcie_gpp_ops
++			device pci 00.2 alias ptdma_1 off end
+ 			device pci 00.3 alias xhci off ops xhci_pci_ops end
+ 			device pci 00.4 alias hda off end
+ 		end
+@@ -42,6 +47,7 @@ chip soc/amd/vermeer
+ 
+ 		device pci 14.0 alias smbus on ops amd_smbus_ops end
+ 		device pci 14.3 alias lpc_bridge on ops amd_lpc_ops end
++		device pci 14.6 alias sdhci off end
+ 
+ 		device pci 18.0 alias data_fabric_0 on ops amd_data_fabric_ops end
+ 		device pci 18.1 alias data_fabric_1 on ops amd_data_fabric_ops end
+diff --git a/src/soc/amd/vermeer/fch.c b/src/soc/amd/vermeer/fch.c
+index 14d63423a4..0bd254e0f0 100644
+--- a/src/soc/amd/vermeer/fch.c
++++ b/src/soc/amd/vermeer/fch.c
+@@ -3,16 +3,20 @@
+ #include <amdblocks/acpi.h>
+ #include <amdblocks/acpimmio.h>
+ #include <amdblocks/amd_pci_util.h>
++#include <amdblocks/aoac.h>
+ #include <amdblocks/gpio.h>
+ #include <amdblocks/i2c.h>
+ #include <amdblocks/reset.h>
+ #include <amdblocks/smi.h>
+ #include <bootstate.h>
+ #include <cpu/x86/smm.h>
++#include <device/device.h>
+ #include <soc/amd_pci_int_defs.h>
++#include <soc/aoac_defs.h>
+ #include <soc/iomap.h>
+ #include <soc/smi.h>
+ #include <soc/southbridge.h>
++#include <static.h>
+ #include <types.h>
+ 
+ static const struct irq_idx_name irq_association[] = {
+@@ -87,6 +91,8 @@ void fch_init(void *chip_info)
+ {
+ 	set_resets_to_cold();
+ 	fch_enable_48mhz_output();
++	if (!is_dev_enabled(DEV_PTR(sdhci)))
++		power_off_aoac_device(FCH_AOAC_DEV_SD);
+ 	i2c_soc_init();
+ 	fch_init_acpi_ports();
+ 	acpi_pm_gpe_add_events_print_events();
+diff --git a/src/soc/amd/vermeer/include/soc/nbio.h b/src/soc/amd/vermeer/include/soc/nbio.h
+index 5c4967f94f..98e1619bbe 100644
+--- a/src/soc/amd/vermeer/include/soc/nbio.h
++++ b/src/soc/amd/vermeer/include/soc/nbio.h
+@@ -34,6 +34,7 @@
+ #define NBIF1_INTR_LINE_ENABLE		0x1083a008	/* one bit per PCI function */
+ /* Straps of the functions behind 07.1 (nbif 0) and 08.1 (nbif 1) */
+ #define NBIF_STRAP(nbif, func, n)	(0x10434000 + (nbif) * 0x400000 + (func) * 0x200 + (n) * 4)
++#define  NBIF_STRAP0_FUNC_EN		BIT(28)
+ #define  NBIF_STRAP2_AER_EN		BIT(16)
+ #define  NBIF_STRAP2_ACS_EN		BIT(17)
+ #define  NBIF_STRAP4_FLR_EN		BIT(22)
+diff --git a/src/soc/amd/vermeer/nbio.c b/src/soc/amd/vermeer/nbio.c
+index ae1b2f0206..5f7baca8c9 100644
+--- a/src/soc/amd/vermeer/nbio.c
++++ b/src/soc/amd/vermeer/nbio.c
+@@ -9,6 +9,7 @@
+ #include <soc/iomap.h>
+ #include <soc/nbio.h>
+ #include <soc/pci_devs.h>
++#include <static.h>
+ #include <types.h>
+ 
+ /* INTx routing of the bridges, in the order of the routing registers */
+@@ -53,18 +54,20 @@ static void init_interrupt_routing(void)
+ 		    BIT(PCI_FUNC(HDA_DEVFN)));
+ }
+ 
+-/* An OS can isolate and reset the internal devices only with these PCIe features. */
+-static void init_internal_devices(void)
++static void init_internal_devices(const struct device *bridge, unsigned int nbif,
++				  unsigned int functions)
+ {
+-	/* Number of functions behind 07.1 and 08.1 */
+-	static const uint8_t functions[] = { 3, 5 };
+-
+-	for (size_t nbif = 0; nbif < ARRAY_SIZE(functions); nbif++) {
+-		for (size_t i = 0; i < functions[nbif]; i++) {
+-			smn_clrsetbits32(NBIF_STRAP(nbif, i, 2), 0,
+-					 NBIF_STRAP2_AER_EN | NBIF_STRAP2_ACS_EN);
+-			smn_clrsetbits32(NBIF_STRAP(nbif, i, 4), 0, NBIF_STRAP4_FLR_EN);
+-		}
++	for (unsigned int i = 0; i < functions; i++) {
++		const struct device *dev = pcidev_path_behind(bridge->downstream,
++							      PCI_DEVFN(0, i));
++
++		if (dev && !dev->enabled)
++			smn_clrsetbits32(NBIF_STRAP(nbif, i, 0), NBIF_STRAP0_FUNC_EN, 0);
++
++		/* An OS can isolate and reset the devices only with these PCIe features. */
++		smn_clrsetbits32(NBIF_STRAP(nbif, i, 2), 0,
++				 NBIF_STRAP2_AER_EN | NBIF_STRAP2_ACS_EN);
++		smn_clrsetbits32(NBIF_STRAP(nbif, i, 4), 0, NBIF_STRAP4_FLR_EN);
+ 	}
+ }
+ 
+@@ -93,7 +96,8 @@ void vermeer_nbio_init(void)
+ 
+ 	init_top_of_memory();
+ 	init_interrupt_routing();
+-	init_internal_devices();
++	init_internal_devices(DEV_PTR(internal_bridge_7_1), 0, 3);
++	init_internal_devices(DEV_PTR(internal_bridge_8_1), 1, 5);
+ 	enable_mmio_window(SMU_BASE_ADDR_LO, SMU_MMIO_BASE);
+ 	enable_mmio_window(IOAPIC_BASE_ADDR_LO, GNB_IO_APIC_ADDR);
+ 

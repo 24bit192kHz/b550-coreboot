@@ -1,0 +1,23 @@
+From 96e9dffe8477ed6e04921d9aadaf09062880130f Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 08:33:46 +0300
+Subject: [PATCH 3/4] board: line counter stops at the payload
+
+---
+ src/mainboard/gigabyte/b550_aorus_elite_v2/dual/crumbs.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/dual/crumbs.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/dual/crumbs.c
+index fb04f979f4..24555517db 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/dual/crumbs.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/dual/crumbs.c
+@@ -70,7 +70,8 @@ void count_unlogged_line(void)
+ {
+ 	static uint16_t lines;
+ 
+-	if (ENV_RAMSTAGE)
++	/* From the payload's start on the bytes belong to the UEFI payload. */
++	if (ENV_RAMSTAGE && !(cmos_bank1_read(MILESTONES) & BIT(MS_PAYLOAD_START)))
+ 		write_unlogged_lines(++lines);
+ }
+ 

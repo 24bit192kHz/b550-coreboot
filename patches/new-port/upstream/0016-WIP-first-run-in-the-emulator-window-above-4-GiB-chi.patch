@@ -1,0 +1,77 @@
+From 2ad9440e6e36004e110eb5526220282eb90b0d9c Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 08:21:53 +0300
+Subject: [PATCH 16/21] WIP: first run in the emulator: window above 4 GiB,
+ chipset firmware pointer, Super I/O functions
+
+---
+ .../gigabyte/b550_aorus_elite_v2/devicetree.cb      | 13 +++++++++++++
+ src/soc/amd/common/block/psp/psp_efs.c              |  3 ++-
+ src/soc/amd/vermeer/Kconfig                         |  1 -
+ 3 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+index 0112e3d103..ae2484d5fa 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+@@ -8,6 +8,8 @@ chip soc/amd/vermeer
+ 	register "cpu_full_scale_a" = "236"
+ 	register "soc_full_scale_a" = "89"
+ 
++	register "above_4g_mmio" = "true"
++
+ 	register "usb2_ports_off" = "0x30"
+ 
+ 	register "i2c[2].speed" = "I2C_SPEED_STANDARD"	# Voltage controller
+@@ -85,14 +87,25 @@ chip soc/amd/vermeer
+ 					.smart = { .tmpin = 3, .tmp_full = 1 },
+ 				}"
+ 
++				device pnp 2e.1 off end	# COM1
++				device pnp 2e.2 off end	# COM2
+ 				device pnp 2e.4 on	# Environment controller
+ 					io 0x60 = 0xa40
+ 					io 0x62 = 0xa30
+ 					irq 0x70 = 0
+ 				end
++				device pnp 2e.5 on	# PS/2 keyboard
++					io 0x60 = 0x60
++					io 0x62 = 0x64
++					irq 0x70 = 1
++				end
++				device pnp 2e.6 off end	# PS/2 mouse
+ 				device pnp 2e.7 on	# GPIO
++					io 0x60 = 0
++					io 0x62 = 0
+ 					irq 0x2a = 0x80	# Two pins are the SMBus to the CPU.
+ 				end
++				device pnp 2e.a off end	# Infrared
+ 			end
+ 		end
+ 	end
+diff --git a/src/soc/amd/common/block/psp/psp_efs.c b/src/soc/amd/common/block/psp/psp_efs.c
+index 225aed5188..3aa2a78403 100644
+--- a/src/soc/amd/common/block/psp/psp_efs.c
++++ b/src/soc/amd/common/block/psp/psp_efs.c
+@@ -68,7 +68,8 @@ size_t efs_read_promontory_fw(void *buf)
+ 	}
+ 
+ 	/* This is a physical address or an offset in the flash. */
+-	offset = efs->promontory_fw_ptr & (16 * MiB - 1);
++	offset = (CONFIG(DRIVERS_AMD_PROMONTORY19) ? efs->promontory19_fw_ptr :
++		  efs->promontory_fw_ptr) & (16 * MiB - 1);
+ 	rdev_munmap(boot_dev, efs);
+ 
+ 	read_bytes = rdev_readat(boot_dev, file_header, offset, sizeof(file_header));
+diff --git a/src/soc/amd/vermeer/Kconfig b/src/soc/amd/vermeer/Kconfig
+index 6b7de01782..ab810f8ef1 100644
+--- a/src/soc/amd/vermeer/Kconfig
++++ b/src/soc/amd/vermeer/Kconfig
+@@ -6,7 +6,6 @@ config SOC_AMD_VERMEER
+ 	select ACPI_SOC_NVS
+ 	select ARCH_X86
+ 	select BOOT_DEVICE_SUPPORTS_WRITES if BOOT_DEVICE_SPI_FLASH
+-	select DEFAULT_X2APIC_RUNTIME
+ 	select DRAM_SUPPORT_DDR4
+ 	select DRIVERS_USB_ACPI
+ 	select DRIVERS_USB_PCI_XHCI

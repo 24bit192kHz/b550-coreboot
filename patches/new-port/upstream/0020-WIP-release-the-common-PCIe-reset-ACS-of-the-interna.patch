@@ -1,0 +1,176 @@
+From bceb49851113d600204dca05d79dad8e9a822f48 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 09:58:31 +0300
+Subject: [PATCH 20/21] WIP: release the common PCIe reset, ACS of the internal
+ bridges, USB port count
+
+---
+ .../gigabyte/b550_aorus_elite_v2/devicetree.cb       |  2 +-
+ .../gigabyte/b550_aorus_elite_v2/mainboard.c         |  1 +
+ src/soc/amd/vermeer/chip.c                           | 12 +++++-------
+ src/soc/amd/vermeer/chip.h                           |  5 ++---
+ src/soc/amd/vermeer/dxio.c                           |  4 ++--
+ src/soc/amd/vermeer/include/soc/nbio.h               |  8 +++++---
+ src/soc/amd/vermeer/nbio.c                           | 10 +++++-----
+ 7 files changed, 21 insertions(+), 21 deletions(-)
+
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+index ae2484d5fa..47b94b17d1 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+@@ -10,7 +10,7 @@ chip soc/amd/vermeer
+ 
+ 	register "above_4g_mmio" = "true"
+ 
+-	register "usb2_ports_off" = "0x30"
++	register "usb2_port_count" = "4"
+ 
+ 	register "i2c[2].speed" = "I2C_SPEED_STANDARD"	# Voltage controller
+ 
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
+index 7915d47507..6402b2dbe8 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
+@@ -13,6 +13,7 @@ static const struct soc_amd_gpio gpio_table[] = {
+ 	PAD_GPI(GPIO_5, PULL_NONE),		/* CPU_FAN by voltage when low, else PWM */
+ 	PAD_NF(GPIO_17, USB_OC1_L, PULL_NONE),
+ 	PAD_GPI(GPIO_21, PULL_NONE),		/* The same for the other four fan headers */
++	PAD_NFO(GPIO_26, PCIE_RST_L, HIGH),	/* Common reset, besides the three below */
+ 	PAD_NF(GPIO_91, SPKR, PULL_NONE),
+ 	PAD_NF(GPIO_115, CLK_REQ1_L, PULL_UP),
+ 	PAD_GPI(GPIO_135, PULL_NONE),
+diff --git a/src/soc/amd/vermeer/chip.c b/src/soc/amd/vermeer/chip.c
+index 0f2b3d674c..d44dd60d19 100644
+--- a/src/soc/amd/vermeer/chip.c
++++ b/src/soc/amd/vermeer/chip.c
+@@ -21,9 +21,8 @@
+ #define SUBSYSTEM_ID_W		0x4c
+ 
+ /* Arguments of SMC_MSG_USB_CONFIG: a register (SMN), a mask, a value and what it belongs to */
+-#define USB_PORT_DISABLE	0x16d80128
+-#define  USB2_PORTS(mask)	(mask)
+-#define  USB3_PORTS(mask)	((mask) << 16)
++#define USB_PORT_COUNT		0x16d80130
++#define  USB2_PORT_COUNT_MASK	0xf
+ #define USB_CONFIG_CONTROLLER	0x01000001
+ #define USB_CONFIG_DONE		0xc0000001
+ 
+@@ -54,14 +53,13 @@ struct device_operations vermeer_root_complex_operations = {
+ static void init_usb(const struct soc_amd_vermeer_config *config)
+ {
+ 	struct smu_payload ports = { .msg = {
+-		USB_PORT_DISABLE, USB3_PORTS(0xf) | USB2_PORTS(0x3f),
+-		USB3_PORTS(config->usb3_ports_off) | USB2_PORTS(config->usb2_ports_off),
+-		USB_CONFIG_CONTROLLER
++		USB_PORT_COUNT, USB2_PORT_COUNT_MASK, config->usb2_port_count, USB_CONFIG_CONTROLLER
+ 	} };
+ 	struct smu_payload done = { .msg = { 0, 0, 0, USB_CONFIG_DONE } };
+ 	struct smu_payload none = { 0 };
+ 
+-	if (send_smu_message(SMC_MSG_USB_CONFIG, &ports) != CB_SUCCESS ||
++	if ((config->usb2_port_count &&
++	     send_smu_message(SMC_MSG_USB_CONFIG, &ports) != CB_SUCCESS) ||
+ 	    send_smu_message(SMC_MSG_USB_CONFIG, &done) != CB_SUCCESS ||
+ 	    send_smu_message(SMC_MSG_USB_INIT, &none) != CB_SUCCESS)
+ 		printk(BIOS_ERR, "The SMU didn't set up the USB controller\n");
+diff --git a/src/soc/amd/vermeer/chip.h b/src/soc/amd/vermeer/chip.h
+index 96509448e2..af0e07f079 100644
+--- a/src/soc/amd/vermeer/chip.h
++++ b/src/soc/amd/vermeer/chip.h
+@@ -25,9 +25,8 @@ struct soc_amd_vermeer_config {
+ 	uint16_t cpu_full_scale_a;
+ 	uint16_t soc_full_scale_a;
+ 
+-	/* Bit masks of the USB ports of the CPU without a connector */
+-	uint8_t usb2_ports_off;
+-	uint8_t usb3_ports_off;
++	/* Number of USB 2.0 ports of the CPU that the board uses. 0: all six */
++	uint8_t usb2_port_count;
+ 
+ 	/* Bit mask of the I2C buses to reset by toggling SCL, see soc/i2c.h */
+ 	uint8_t i2c_scl_reset;
+diff --git a/src/soc/amd/vermeer/dxio.c b/src/soc/amd/vermeer/dxio.c
+index 85b7b0230f..28a1d63d9b 100644
+--- a/src/soc/amd/vermeer/dxio.c
++++ b/src/soc/amd/vermeer/dxio.c
+@@ -203,7 +203,7 @@ static void build_config(const struct vermeer_pcie_port *ports, size_t count)
+ 			.end_lane = ports[i].last_lane,
+ 			.gpio_group = DXIO_GROUP_UNUSED,
+ 			/* Comes back in a reset event */
+-			.reset_group = i + 1,
++			.reset_group = DXIO_GROUP_UNUSED + 1 + i,
+ 			.devfn = ports[i].devfn,
+ 			.link_caps = DXIO_LINK_PRESENT | DXIO_LINK_EN_OFF_CONFIG |
+ 				     DXIO_LINK_OFF_UNUSED,
+@@ -298,7 +298,7 @@ static enum cb_err train_links(const struct vermeer_pcie_port *ports)
+ 		}
+ 
+ 		if (event == DXIO_EVENT_RESET) {
+-			const uint32_t index = args[3] - 1;
++			const uint32_t index = args[3] - DXIO_GROUP_UNUSED - 1;
+ 
+ 			if (index < config.engine_count)
+ 				gpio_set(ports[index].reset_gpio, state);
+diff --git a/src/soc/amd/vermeer/include/soc/nbio.h b/src/soc/amd/vermeer/include/soc/nbio.h
+index 98e1619bbe..7789972553 100644
+--- a/src/soc/amd/vermeer/include/soc/nbio.h
++++ b/src/soc/amd/vermeer/include/soc/nbio.h
+@@ -10,8 +10,6 @@
+ #define SMU_MMIO_BASE			0xfd000000
+ 
+ /* Host bridge 00:00.0, configuration space */
+-#define NB_PCI_CTRL			0x4c
+-#define  NB_PCI_CTRL_MMIO_ENABLE	BIT(23)
+ #define NB_TOP_OF_DRAM_SLOT1		0x90
+ 
+ /* IOHC (SMN) */
+@@ -32,7 +30,11 @@
+ #define IOMMU_L2_SB_LOCATION		0x1420112c
+ #define IOAPIC_BR_INTERRUPT_ROUTING(n)	(0x14600040 + (n) * 4)
+ #define NBIF1_INTR_LINE_ENABLE		0x1083a008	/* one bit per PCI function */
+-/* Straps of the functions behind 07.1 (nbif 0) and 08.1 (nbif 1) */
++/* Straps of 07.1 (nbif 0) and 08.1 (nbif 1) */
++#define NBIF_PORT_STRAP0(nbif)		(0x10431000 + (nbif) * 0x400000)
++#define  NBIF_PORT_STRAP0_ACS_EN	BIT(2)
++#define  NBIF_PORT_STRAP0_AER_EN	BIT(3)
++/* Straps of the functions behind them */
+ #define NBIF_STRAP(nbif, func, n)	(0x10434000 + (nbif) * 0x400000 + (func) * 0x200 + (n) * 4)
+ #define  NBIF_STRAP0_FUNC_EN		BIT(28)
+ #define  NBIF_STRAP2_AER_EN		BIT(16)
+diff --git a/src/soc/amd/vermeer/nbio.c b/src/soc/amd/vermeer/nbio.c
+index 5f7baca8c9..0bf41e114c 100644
+--- a/src/soc/amd/vermeer/nbio.c
++++ b/src/soc/amd/vermeer/nbio.c
+@@ -57,6 +57,10 @@ static void init_interrupt_routing(void)
+ static void init_internal_devices(const struct device *bridge, unsigned int nbif,
+ 				  unsigned int functions)
+ {
++	/* With these PCIe features an OS can isolate and reset each device. */
++	smn_clrsetbits32(NBIF_PORT_STRAP0(nbif), 0,
++			 NBIF_PORT_STRAP0_AER_EN | NBIF_PORT_STRAP0_ACS_EN);
++
+ 	for (unsigned int i = 0; i < functions; i++) {
+ 		const struct device *dev = pcidev_path_behind(bridge->downstream,
+ 							      PCI_DEVFN(0, i));
+@@ -64,7 +68,6 @@ static void init_internal_devices(const struct device *bridge, unsigned int nbif
+ 		if (dev && !dev->enabled)
+ 			smn_clrsetbits32(NBIF_STRAP(nbif, i, 0), NBIF_STRAP0_FUNC_EN, 0);
+ 
+-		/* An OS can isolate and reset the devices only with these PCIe features. */
+ 		smn_clrsetbits32(NBIF_STRAP(nbif, i, 2), 0,
+ 				 NBIF_STRAP2_AER_EN | NBIF_STRAP2_ACS_EN);
+ 		smn_clrsetbits32(NBIF_STRAP(nbif, i, 4), 0, NBIF_STRAP4_FLR_EN);
+@@ -101,12 +104,9 @@ void vermeer_nbio_init(void)
+ 	enable_mmio_window(SMU_BASE_ADDR_LO, SMU_MMIO_BASE);
+ 	enable_mmio_window(IOAPIC_BASE_ADDR_LO, GNB_IO_APIC_ADDR);
+ 
+-	/* The IOMMU needs to know where the FCH is. */
++	/* The IOMMU stops the SMIs of an FCH that it doesn't know. */
+ 	smn_write32(IOMMU_L1_SB_LOCATION, sb_location);
+ 	smn_write32(IOMMU_L2_SB_LOCATION, sb_location);
+-
+-	/* Without this, no SMI of the FCH reaches a core. */
+-	pci_or_config32(SOC_GNB_DEV, NB_PCI_CTRL, NB_PCI_CTRL_MMIO_ENABLE);
+ }
+ 
+ /* An OS would wait for the link of a visible bridge, or hang on a device that nobody set up. */

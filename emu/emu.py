@@ -16,11 +16,11 @@ value for read as zero; --unknown changes that (saved live values, all ones, or 
 An image with the boot switch (tools/make_dual.py) starts in the stock BIOS's reset segment, as
 the PSP starts it. --arm sets the CMOS bytes that send it to coreboot; without them the run ends
 where the stock code would go on, because the stock BIOS itself is not modelled here.
-The UEFI payload runs until it reports that there is nothing to boot, SeaBIOS (--payload S) too.
+The UEFI payload runs until it reports that there is nothing to boot, GRUB and SeaBIOS too (dual image: GRUB is the default, --payload U the UEFI).
 
-  emu.py IMAGE [--max-seconds N] [--log FILE] [--cmos-e3 HEX] [--arm MODE] [--payload S]
+  emu.py IMAGE [--max-seconds N] [--log FILE] [--cmos-e3 HEX] [--arm MODE] [--payload U|M]
 """
-import argparse, bisect, collections, ctypes, pathlib, re, struct, sys, time, os, mmap, zlib, hashlib
+import argparse, bisect, collections, ctypes, pathlib, re, struct, sys, time, os, mmap, zlib, hashlib, threading
 from unicorn import *
 from unicorn.x86_const import *
 
@@ -49,7 +49,7 @@ M32 = 0xffffffff
 log = collections.OrderedDict()
 def note(kind, msg):
     k = (kind, msg); log[k] = log.get(k, 0) + 1
-    if log[k] == 1 and kind in VERBOSE: print(f'[{kind}] {msg}')
+    if (log[k] == 1 or 'SMN' in VERBOSE) and kind in VERBOSE: print(f'[{kind}] {msg}')
 VERBOSE = {'RESET', 'FLASH', 'FAULT', 'STOP', 'SWITCH', 'STATE', 'UEFI', 'CMOSW', 'SMBUSW', 'FANW', 'VRMW'} | set(filter(None, A.trace.split(',')))
 
 # ---------------------------------------------------------------- flash chip
@@ -209,6 +209,8 @@ def route(bus, dv, fn):
         if not br: return None
         if br.c[0x19] == bus:
             if br.live == (2, 0, 2) and fn == 0 and (pt.regs.get(0x41b, 0) << 8 | pt.regs.get(0x41a, 0)) >> dv & 1: return None   # port switched off
+            if br.live == (2, 0, 2) and not pt.regs.get(0x151, 6) & 4: return None                      # start 143: with this bit cleared all ports are gone
+            if br.c[0x19] == 2 and (dv, fn) == (0, 1) and not pt.regs.get(0x151, 6) & 2: return None      # start 144: with this bit cleared the SATA controller is gone
             return next((k for k in br.kids if k.live[1:] == (dv, fn)), None)
         level = br.kids
 
@@ -220,6 +222,7 @@ class Unknown(dict):                              # SMN registers nobody has a v
         elif A.unknown.startswith('rnd'): v = zlib.crc32(b'%s%08x' % (A.unknown.encode(), a))
         s[a] = v; return v
 smn = Unknown(); smn_w = collections.OrderedDict(); smn_r = collections.OrderedDict()
+smn[0x13e1007c] = 0x80001                        # where the FCH is (log of the board)
 DXIO_DMA = 0x0a25f000
 class Smu:
     MSG, RESP, ARG = 0x3b10530, 0x3b1057c, 0x3b109c4
@@ -242,6 +245,10 @@ class Smu:
             c = a[0]; r[0] = 3
             if c == 0x13: r[1] = 0x301
             if c == 0x23 and a[5] == 3: s.desc = bytearray(uc.mem_read(a[2], a[3] * 4))
+            if c == 0x307:                                # a reset event names the group of the description
+                e = [s.desc[16 + 40*i:56 + 40*i] for i in range(struct.unpack_from('<H', s.desc, 12)[0])]
+                g = {2: [x[5] for x in e if x[16] & 2], 7: [x[5] for x in e if x[2] == 0], 8: [x[5] for x in e if x[2] == 16]}
+                s.ev = [(k, st, g[n][0]) if k == 4 and g.get(n) else (k, st, n) for k, st, n in s.ev]
             if c == 0x14:
                 d = bytearray(s.desc or bytes(16))
                 n = struct.unpack_from('<H', d, 12)[0]
@@ -253,7 +260,11 @@ class Smu:
                 uc.mem_write(a[2], bytes(d[:a[3]*4]))
             if c == 9 and s.ev:
                 r[1], r[2], r[3] = s.ev.pop(0)
+                s.last = r[1:3]
                 if r[1:3] == [2, 13]: s.trained()
+            if c == 0x308 and getattr(s, "last", 0) == [2, 8] and mm.get(0xfed8156a, 0) & 0xc0 != 0xc0:
+                # starts 131, 132, 137: the firmware goes on to the chipset, which is still held in reset, and the data fabric gives up
+                print("BOARD CRASH: GPIO 26 (PCIE_RST_L) still holds the chipset in reset when the training goes on", flush=True); os._exit(3)
             if c == 0x810: s.speed(a[3], a[2])
             note('DXIO', f'request {c:#x} {[hex(x) for x in a[1:]]} -> {[hex(x) for x in r]}')
         elif msg == 0x0d:
@@ -294,12 +305,14 @@ if A.unknown == 'live':                           # values saved from the runnin
     LIVE_SMN = {int(l.split()[0], 16): int(l.split()[1], 16) for l in (P/'baseline/smn-live.txt').read_text().splitlines() if len(l.split()) == 2}
     for a_ in (0x30081018, 0x32081018): LIVE_SMN.pop(a_, None)   # thread enable: the result, not the start value
 def smn_rd(a):
+    if 'SMN' in VERBOSE: print(f'[SMN] R {a:08x}')
     a &= ~3
     if a not in smn and a in LIVE_SMN: smn[a] = LIVE_SMN[a]
     smn_r[a] = smn_r.get(a, 0) + 1
     if a == 0x3810570: return 0x80000000 | smn[a] & 0xff0000      # PSP mailbox: ready, status 0
     return smn[a]
 def smn_wr(a, v):
+    if 'SMN' in VERBOSE: print(f'[SMN] W {a:08x} {v:08x}')
     smn_w.setdefault(a, []).append(v); smn[a] = v
     if a == Smu.MSG: smu.go(v)
     if a == Smu.R_MSG: smu.go2(v)
@@ -328,8 +341,9 @@ live_gpio = {int(a): int(b, 16) for a, b in re.findall(r'^#(\d+)\s.*\|(0x[0-9a-f
 for g, v in live_gpio.items():
     mm_a = 0xfed81500 + 4*g
     for i in range(4): mm[mm_a+i] = v >> 8*i & 0xff
+for i in range(4): mm[0xfed81568+i] = 0x00040000 >> 8*i & 0xff      # low when coreboot starts (log of start 133)
 # FCH PM and MISC as the vendor firmware left them (baseline/fch-live.txt), unless --cold-fch
-for a, v in {0xfed80300: 0xe3070bf7, 0xfed80304: 0x10400, 0xfed80308: 0x21c0514, 0xfed80374: 0x19060517,
+for a, v in {0xfed80298: 0x0fffffff, 0xfed80300: 0xe3070bf7, 0xfed80304: 0x10400, 0xfed80308: 0x21c0514, 0xfed80374: 0x19060517,
              0xfed803c0: 0x800, 0xfed803e8: 0x1000004, 0xfed803ec: 0x7f0b1615, 0xfed803f0: 0x739c,
              0xfed80e00: 0x1186ffff, 0xfed80e04: 0x100f0, 0xfed80e40: 0x1004044}.items():
     for i in range(4): mm[a+i] = 0 if A.cold_fch else v >> 8*i & 0xff
@@ -387,25 +401,38 @@ nct3933 = {}                                       # DRAM voltage chip, SMBus ad
 vrm = {p: {0x21: 0x384, 0x23: 0, 0x28: l, 0xf0: 0x3104, 0x98: 0x33} for p, l in ((0, 0x4e), (1, 0x7e))}; vrmint = {0xe0dd: 0xd9070784, 0xe992: 0, 0xe993: 0}
 vrmint[0xea0b] = 0x00000008; vrmint[0xea] = 0xd0000008
 if A.cold_fch: vrm[0].update({0x23: 9, 0x28: 0x82}); vrm[1][0x28] = 0xd2; vrmint.update({0xe0dd: 0xd90707c4, 0xe992: 0x4c801, 0xe993: 0x4c801, 0xea0b: 0x1c0b, 0xea: 0x800})   # as read after a power off, starts 46 and 50
-vrmpage, vrmptr, i2q, i2rx, i2raw = [0], [0], [], [], [0]
+vrmpage, vrmptr, i2q, i2rx, i2raw, i2ans = [0], [0], [], [], [0], []
+# The same chip on I2C controller 2 (DesignWare), which shares its pins with the SMBus
+def vrm_answer(q):                                 # bytes after a repeated start
+    if q == [0xc5]: return list(vrmint.get(vrmptr[0], 0).to_bytes(4, 'little'))
+    if len(q) == 1: return [vrmpage[0]] if q[0] == 0 else list(vrm[vrmpage[0]].get(q[0], 0xffff).to_bytes(2, 'little'))
+    return []
+def vrm_write(q):
+    if len(q) == 3 and q[0] == 0xc7: vrmptr[0] = q[1] | q[2] << 8
+    elif len(q) == 5 and q[0] == 0xc5: vrmint[vrmptr[0]] = int.from_bytes(bytes(q[1:]), 'little') & (0xffff if vrmptr[0] == 0xea0b else M32); note('VRMW', f'internal {vrmptr[0]:#x} = {vrmint[vrmptr[0]]:#x}')
+    elif len(q) == 2 and q[0] == 0: vrmpage[0] = q[1]
+    elif len(q) == 3 and q[0] in (0x23, 0x28, 0xf0): vrm[vrmpage[0]][q[0]] = q[1] | q[2] << 8; note('VRMW', f'page {vrmpage[0]} register {q[0]:#x} = {q[1] | q[2] << 8:#x}')
+    else: note('VRMW', f'UNKNOWN {bytes(q).hex()}')
 def i2c2_cmd(v):
     ok = mm.get(0xfed80d71, 0) & 3 == 1 and mm.get(0xfed80d72, 0) & 3 == 1 and mm.get(0xfedc4004, 0) & 0x3ff == 0x60 and mm.get(0xfedc406c, 0) & 1 and mm.get(0xfedc4000, 0) == 0x63 and A.fault != 'novrm'
     if not ok: i2raw[0] |= 0x40; note('VRM', 'I2C2 aborts'); return
     if v & 0x100:
-        if v & 0x400: i2rx.extend(vrmint.get(vrmptr[0], 0).to_bytes(4, 'little') if i2q == [0xc5] else b'\xff' * 4)
+        if i2q: i2ans[:] = vrm_answer(i2q); i2q.clear()
+        i2rx.append(i2ans.pop(0) if i2ans else 0xff)
     else: i2q.append(v & 0xff)
     if v & 0x200:
-        if len(i2q) == 3 and i2q[0] == 0xc7: vrmptr[0] = i2q[1] | i2q[2] << 8
-        elif len(i2q) == 5 and i2q[0] == 0xc5: vrmint[vrmptr[0]] = int.from_bytes(bytes(i2q[1:]), 'little') & (0xffff if vrmptr[0] == 0xea0b else M32); note('VRMW', f'internal {vrmptr[0]:#x} = {vrmint[vrmptr[0]]:#x}')
-        elif i2q != [0xc5]: note('VRMW', f'UNKNOWN {bytes(i2q).hex()}')
+        if i2q: vrm_write(i2q)
         i2q.clear(); i2raw[0] |= 0x200
 def i2c2_rd(a):
     o = a & 0xff
     if o == 0x10: return i2rx.pop(0) if i2rx else 0
     if o == 0x34: return i2raw[0]
     if o == 0x40: i2raw[0] = 0; return 0
+    if o == 0x54: i2raw[0] &= ~0x40; return 0
+    if o == 0x60: i2raw[0] &= ~0x200; return 0
     if o == 0x70: return 6 | (8 if i2rx else 0)
     if o == 0x9c: return mm.get(0xfedc406c, 0) & 1
+    if o == 0xfc: return 0x44570140
     return sum(mm.get(a+i, 0) << 8*i for i in range(4))
 # IT5702, the start watch, SMBus address 0x68 (as in the recorded stock start): a restart through the stock BIOS leaves 10 in register 0f, it wants 90 there
 itwatch = {0x0d: 0, 0x0e: 0, 0x0f: 0x10}; smblk, smpos = [], [0]
@@ -448,6 +475,7 @@ def mmio_rd(a, n):
     if a == 0xfed80a05: smpos[0] += 1
     if a == 0xfed80a07: smpos[0] += 1; return smblk[smpos[0] - 1] if smpos[0] <= len(smblk) else 0
     if 0xfedc4000 <= a < 0xfedc4100: return i2c2_rd(a)
+    if a in (0xfedc20fc, 0xfedc30fc, 0xfedc50fc): return 0x44570140              # the other I2C controllers: type register only
     if a >= 0xfed80000 and a < 0xfedf0000: return sum(mm.get(a+i, 0) << 8*i for i in range(n))
     h = bar_dev(a)
     if h:
@@ -541,7 +569,9 @@ def mmio_wr(a, n, v):
     if h:
         d, o, off = h
         if d.live == (2, 0, 0):
-            if off == 0x3000: pt.lo = v & 0xff
+            if off == 0x3000:
+                pt.lo = v & 0xff
+                if n >= 2: pt.hi = v >> 8 & 0xff
             elif off == 0x3001: pt.hi = v & 0xff
             elif off == 0x3004: pt.last = v & 0xff; pt.regs[pt.hi << 8 | pt.lo] = v & 0xff
             elif off == 0x3010:
@@ -557,7 +587,7 @@ def mmio_wr(a, n, v):
 # Two separate banks: 0x70/0x71 is the clock and its RAM, 0x72/0x73 (cmos) belongs to the firmware.
 # Bytes 00-0f of the latter as read under stock on 2026-12-22, XMP on; AMD's ABL uses 4 to 7 and d.
 rtc = bytearray(128)
-cmos = bytearray(pathlib.Path(A.cmos).read_bytes() if A.cmos else bytes.fromhex('000000280f005aa518d0b6bc00040f00') + bytes(240))
+cmos = bytearray(pathlib.Path(A.cmos).read_bytes() if A.cmos else bytes.fromhex('000000280f005aa518d0b6bc00050f00') + bytes(240))
 if A.cmos_e3 is not None: cmos[0xe3] = A.cmos_e3
 if A.arm is not None: cmos[0xe3:0xe8] = bytes([0x5c, A.arm, 0xff - A.arm, 3, 0])
 if A.payload: cmos[0xee] = ord(A.payload)
@@ -623,7 +653,7 @@ def out_(u, port, n, v, _):
     if port == 0x72: io['c72'] = v; return
     if port in (0x71, 0x73):
         if port == 0x71: rtc[io['c70'] & 0x7f] = v; return
-        i = io['c72']; cmos[i] = v; note('CMOSW', f'{i:#x} = {v:#x}') if i < 0xe0 else None; return
+        i = io['c72']; cmos[i] = v; note('CMOSW', f'{i:#x} = {v:#x}') if i < 0xe0 and i != 0xd else None; return    # 0x0d: RAM training mark, coreboot confirms it
     if port == 0xcf8: io['cf8'] = v; return
     if 0xcfc <= port < 0xd00:
         c = io['cf8']; cfg_wr(c >> 16 & 0xff, c >> 11 & 31, c >> 8 & 7, (c & 0xfc) + (port - 0xcfc) | (c >> 16 & 0xf00), n, v); return
@@ -797,7 +827,7 @@ def handoff():
     for d in (d for d in pci.values() if not hidden(d)):
         L.append('pci %x %x %x %d %s' % (bus(d), *d.live[1:], d.bridge, bytes(d.c).hex()))
         L += [f'bar {k:x} {n:x} {f:x}' for k, (n, f) in d.sizes.items()]
-    if getattr(smu, 'pcc', 0) and smu_window(): L.append(f'pcc {smu.pcc:x}')
+    if getattr(smu, 'pcc', 0) and smu_window(): L.append(f'pcc {smu.pcc:x}'); L += [f'cpc {t} {smu.best[t // 2]} 111 57 19' for t in range(32)]
     (o/'state.txt').write_text('\n'.join(L) + '\n')
 def on_post(v):
     if A.fault == 'ramwrite':                              # what coreboot must never do; tests that it would be seen
@@ -900,6 +930,11 @@ if DUAL:
 else: scan(dst, end)
 for c_ in cpus[1:]: c_.uc.hook_add(UC_HOOK_CODE, on_sipi, None, 0x30000, 0x30000)
 uc.hook_add(UC_HOOK_CODE, romstage_entry, None, 0x0a280031, 0x0a280031)
+def grub_watch():                                  # beside the CPU: stopping it every few seconds to look can break what it is doing
+    while not done:
+        time.sleep(1)
+        if RAM.find(b'No GRUB menu found', 0xbf000000) >= 0: stop('GRUB is idle: no menu on any drive'); return
+if DUAL and A.payload not in ('U', 'M') and not os.environ.get('GRUB_RESTART'): threading.Thread(target=grub_watch, daemon=True).start()
 t0 = time.time(); idle = 0
 try:
     uc.emu_start(boot, end - 16); reset_ctx = uc.context_save()      # at the reset vector, nothing executed yet
@@ -949,6 +984,8 @@ print('CMOS e8-ff:', cmos[0xe8:].hex(' '))
 print('interrupts', dict(ints)); print('SeaBIOS console:', len(t2), 'bytes'); print(t2[-1800:])
 g_ = int.from_bytes(bytes(mm.get(0xfed80b00 + i, 0) for i in range(4)), 'little'); n_ = mm.get(0xfed80b04, 0) | mm.get(0xfed80b05, 0) << 8
 print('start watch:', 'answered' if (itwatch[0x0d], itwatch[0x0e], itwatch[0x0f]) == (0x78, 1, 0x90) else f'NOT answered {itwatch}', '| hang guard:', f'{n_} s' if g_ & 1 and not g_ & 0xc and mm.get(0xfed80300, 0) & 0x80 and mm.get(0xfed80303, 0) & 0xf == 3 else 'off')
+# the IOMMU stops the SMIs of an FCH whose place it does not know (measured in start 134, 2026-12-24)
+print('SMI path:', 'open' if (smn_w.get(0x15600024) or [0])[-1] == 0x80001 else f'CLOSED, IOMMU L1 FCH location is {smn_w.get(0x15600024)}')
 print('voltage controller:', ' '.join(f'{vrm[p][0xf0]:04x}/{vrm[p][0x23]:04x}/{vrm[p][0x28]:04x}' for p in (0, 1)), ' '.join(f'{x:08x}' for x in vrmint.values()), 'page', vrmpage[0], 'pins', mm.get(0xfed80d71, 0) & 3, mm.get(0xfed80d72, 0) & 3)
 print('fans:', ' | '.join(f'{ec[c]:02x} ' + ec[b:b+6].hex() for c, b in zip((0x15, 0x16, 0x17, 0x7f, 0xa7), (0x60, 0x68, 0x70, 0x78, 0xa0))), f'main {ec[0]:02x} {ec[0x13]:02x} {ec[0x14]:02x} sensors {ec[0x51]:02x} bank2 {ecb[2][0x1e]:02x} pump {'on' if pump_on() else 'OFF'}')
 address_check()

@@ -1,0 +1,442 @@
+From b6229fa32814f61aed61f8b71cb3f1fdb3d55d3e Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 08:07:54 +0300
+Subject: [PATCH 13/21] WIP: memory list, voltage controller, fan mode pins,
+ USB port switch
+
+---
+ .../gigabyte/b550_aorus_elite_v2/Makefile.mk  |   1 +
+ .../b550_aorus_elite_v2/devicetree.cb         |   4 +
+ .../gigabyte/b550_aorus_elite_v2/mainboard.c  |   5 +
+ .../gigabyte/b550_aorus_elite_v2/vrm.c        | 118 ++++++++++++++++++
+ src/soc/amd/vermeer/Makefile.mk               |   1 +
+ src/soc/amd/vermeer/apob.c                    |  31 ++++-
+ src/soc/amd/vermeer/chip.c                    |  21 +++-
+ src/soc/amd/vermeer/chip.h                    |   4 +
+ src/soc/amd/vermeer/dmi.c                     |  60 +++++++++
+ src/soc/amd/vermeer/include/soc/apob.h        |  15 +++
+ 10 files changed, 250 insertions(+), 10 deletions(-)
+ create mode 100644 src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c
+ create mode 100644 src/soc/amd/vermeer/dmi.c
+
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk b/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk
+index 11ac1f63f7..09d88429c7 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/Makefile.mk
+@@ -4,3 +4,4 @@ bootblock-y += bootblock.c
+ 
+ ramstage-y += mainboard.c
+ ramstage-y += ports.c
++ramstage-y += vrm.c
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+index 1cd7628ae3..744090fa81 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/devicetree.cb
+@@ -8,6 +8,10 @@ chip soc/amd/vermeer
+ 	register "cpu_full_scale_a" = "236"
+ 	register "soc_full_scale_a" = "89"
+ 
++	register "usb2_ports_off" = "0x30"
++
++	register "i2c[2].speed" = "I2C_SPEED_STANDARD"	# Voltage controller
++
+ 	device domain 0 on
+ 		subsystemid 0x1458 0x5001 inherit
+ 		device ref iommu on end
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
+index 4670997f7c..7915d47507 100644
+--- a/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/mainboard.c
+@@ -10,11 +10,16 @@
+ 
+ static const struct soc_amd_gpio gpio_table[] = {
+ 	PAD_GPO(GPIO_3, LOW),			/* M2A_CPU reset */
++	PAD_GPI(GPIO_5, PULL_NONE),		/* CPU_FAN by voltage when low, else PWM */
+ 	PAD_NF(GPIO_17, USB_OC1_L, PULL_NONE),
++	PAD_GPI(GPIO_21, PULL_NONE),		/* The same for the other four fan headers */
+ 	PAD_NF(GPIO_91, SPKR, PULL_NONE),
+ 	PAD_NF(GPIO_115, CLK_REQ1_L, PULL_UP),
++	PAD_GPI(GPIO_135, PULL_NONE),
+ 	PAD_GPO(GPIO_136, LOW),			/* PCIEX16 reset */
++	PAD_GPI(GPIO_138, PULL_NONE),
+ 	PAD_GPO(GPIO_140, HIGH),		/* B550 reset */
++	PAD_GPI(GPIO_141, PULL_NONE),
+ };
+ 
+ static const struct fch_irq_routing fch_irq_map[] = {
+diff --git a/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c b/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c
+new file mode 100644
+index 0000000000..1e9a3758ba
+--- /dev/null
++++ b/src/mainboard/gigabyte/b550_aorus_elite_v2/vrm.c
+@@ -0,0 +1,118 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * Renesas RAA229004, the controller of the CPU and SoC voltages. It forgets these settings when
++ * the power goes off, so they must be there before the CPU leaves its reset clock.
++ */
++
++#include <bootstate.h>
++#include <console/console.h>
++#include <delay.h>
++#include <device/i2c_simple.h>
++#include <gpio.h>
++#include <types.h>
++
++#define VRM_BUS				2
++#define VRM_ADDRESS			0x60
++
++#define PMBUS_PAGE			0x00
++#define  PAGE_CPU			0
++#define  PAGE_SOC			1
++#define PMBUS_VOUT_CAL_OFFSET		0x23
++#define PMBUS_VOUT_DROOP		0x28	/* The load line */
++#define PMBUS_REVISION			0x98
++#define  PMBUS_REVISION_1_3		0x33
++#define RENESAS_DATA			0xc5
++#define RENESAS_ADDRESS			0xc7
++#define RENESAS_MODE			0xf0
++#define  VOLTAGE_FROM_PMBUS		0x0030	/* instead of from the CPU */
++
++/* The vendor firmware's values for registers that have no public description */
++static const struct {
++	uint16_t address;
++	uint32_t value;
++} renesas_registers[] = {
++	{ 0xe0dd, 0xd9070784 },
++	{ 0xe992, 0x00000000 },
++	{ 0xe993, 0x00000000 },
++	{ 0xea0b, 0xd0000008 },
++	{ 0x00ea, 0xd0000008 },
++};
++
++static int write_word(uint8_t command, uint16_t value)
++{
++	uint8_t data[] = { command, value, value >> 8 };
++
++	return i2c_write_raw(VRM_BUS, VRM_ADDRESS, data, sizeof(data));
++}
++
++static int select_page(uint8_t page)
++{
++	return i2c_writeb(VRM_BUS, VRM_ADDRESS, PMBUS_PAGE, page);
++}
++
++static int let_cpu_control_voltage(uint8_t page)
++{
++	uint8_t mode[2];
++
++	if (select_page(page) ||
++	    i2c_read_bytes(VRM_BUS, VRM_ADDRESS, RENESAS_MODE, mode, sizeof(mode)))
++		return -1;
++
++	return write_word(RENESAS_MODE, (mode[1] << 8 | mode[0]) & ~VOLTAGE_FROM_PMBUS) ||
++	       write_word(PMBUS_VOUT_CAL_OFFSET, 0);
++}
++
++static int write_renesas_register(uint16_t address, uint32_t value)
++{
++	uint8_t data[] = { RENESAS_DATA, value, value >> 8, value >> 16, value >> 24 };
++
++	if (write_word(RENESAS_ADDRESS, address))
++		return -1;
++	udelay(100);
++	if (i2c_write_raw(VRM_BUS, VRM_ADDRESS, data, sizeof(data)))
++		return -1;
++	udelay(100);
++	return 0;
++}
++
++static int set_up_controller(void)
++{
++	uint8_t revision;
++
++	if (i2c_readb(VRM_BUS, VRM_ADDRESS, PMBUS_REVISION, &revision) ||
++	    revision != PMBUS_REVISION_1_3)
++		return -1;
++
++	if (let_cpu_control_voltage(PAGE_SOC) || let_cpu_control_voltage(PAGE_CPU))
++		return -1;
++
++	for (size_t i = 0; i < ARRAY_SIZE(renesas_registers); i++) {
++		if (write_renesas_register(renesas_registers[i].address,
++					   renesas_registers[i].value))
++			return -1;
++	}
++
++	return write_word(PMBUS_VOUT_DROOP, 0x4e) || select_page(PAGE_SOC) ||
++	       write_word(PMBUS_VOUT_DROOP, 0x7e) || select_page(PAGE_CPU);
++}
++
++static void init_vrm(void *unused)
++{
++	/* The SMBus and this I2C controller share the pins. */
++	static const struct soc_amd_gpio i2c_pads[] = {
++		PAD_NF(GPIO_113, I2C2_SCL, PULL_NONE),
++		PAD_NF(GPIO_114, I2C2_SDA, PULL_NONE),
++	};
++	static const struct soc_amd_gpio smbus_pads[] = {
++		PAD_NF(GPIO_113, SCL0, PULL_NONE),
++		PAD_NF(GPIO_114, SDA0, PULL_NONE),
++	};
++
++	gpio_configure_pads(i2c_pads, ARRAY_SIZE(i2c_pads));
++	if (set_up_controller())
++		printk(BIOS_ERR, "Can't set up the voltage controller\n");
++	gpio_configure_pads(smbus_pads, ARRAY_SIZE(smbus_pads));
++}
++
++BOOT_STATE_INIT_ENTRY(BS_DEV_INIT_CHIPS, BS_ON_EXIT, init_vrm, NULL);
+diff --git a/src/soc/amd/vermeer/Makefile.mk b/src/soc/amd/vermeer/Makefile.mk
+index 527942b167..7494ed5ec3 100644
+--- a/src/soc/amd/vermeer/Makefile.mk
++++ b/src/soc/amd/vermeer/Makefile.mk
+@@ -20,6 +20,7 @@ ramstage-y	+= apob.c
+ ramstage-y	+= chip.c
+ ramstage-y	+= cppc.c
+ ramstage-y	+= cpu.c
++ramstage-y	+= dmi.c
+ ramstage-y	+= dxio.c
+ ramstage-y	+= fch.c
+ ramstage-y	+= ../cezanne/mca.c
+diff --git a/src/soc/amd/vermeer/apob.c b/src/soc/amd/vermeer/apob.c
+index b11c61f514..fa75a5367c 100644
+--- a/src/soc/amd/vermeer/apob.c
++++ b/src/soc/amd/vermeer/apob.c
+@@ -4,6 +4,8 @@
+ #include <soc/apob.h>
+ #include <types.h>
+ 
++#define APOB_MEMORY_GROUP	1
++#define APOB_MEMORY_MODULES	17
+ #define APOB_FABRIC_GROUP	9
+ #define APOB_SYSTEM_MEMORY_MAP	9
+ 
+@@ -12,6 +14,13 @@ struct apob_entry {
+ 	uint32_t type;
+ 	uint32_t instance;
+ 	uint32_t size;
++	uint8_t hmac[0x20];
++} __packed;
++
++struct memory_modules {
++	struct apob_entry header;
++	uint32_t version;
++	struct apob_memory_module modules[VERMEER_MAX_MODULES];
+ } __packed;
+ 
+ struct memory_hole {
+@@ -23,15 +32,14 @@ struct memory_hole {
+ 
+ struct system_memory_map {
+ 	struct apob_entry header;
+-	uint8_t reserved[0x20];
+ 	uint64_t top;
+ 	uint32_t count;
+ 	uint32_t padding;
+ 	struct memory_hole holes[];
+ } __packed;
+ 
+-static const struct system_memory_map *find_memory_map(const struct apob_base_header *apob,
+-						       size_t capacity)
++static const void *find_entry(const struct apob_base_header *apob, size_t capacity,
++			      uint32_t group, uint32_t type)
+ {
+ 	if (capacity < sizeof(*apob) || apob->signature != APOB_SIGNATURE ||
+ 	    apob->size > capacity || apob->offset_of_first_entry < sizeof(*apob))
+@@ -44,8 +52,8 @@ static const struct system_memory_map *find_memory_map(const struct apob_base_he
+ 		if (entry->size < sizeof(*entry) || entry->size > apob->size - offset)
+ 			return NULL;
+ 
+-		if (entry->group == APOB_FABRIC_GROUP && entry->type == APOB_SYSTEM_MEMORY_MAP)
+-			return (const struct system_memory_map *)entry;
++		if (entry->group == group && entry->type == type)
++			return entry;
+ 
+ 		offset += entry->size;
+ 	}
+@@ -53,12 +61,23 @@ static const struct system_memory_map *find_memory_map(const struct apob_base_he
+ 	return NULL;
+ }
+ 
++const struct apob_memory_module *vermeer_get_memory_modules(void)
++{
++	const void *apob = (const void *)(uintptr_t)CONFIG_PSP_APOB_DRAM_ADDRESS;
++	const struct memory_modules *modules = find_entry(apob, CONFIG_PSP_APOB_DRAM_SIZE,
++							  APOB_MEMORY_GROUP,
++							  APOB_MEMORY_MODULES);
++
++	return modules && modules->header.size == sizeof(*modules) ? modules->modules : NULL;
++}
++
+ /* The PSP and SMU can retain parts of DRAM below TOP_MEM2 after boot. */
+ bool vermeer_get_dram_map(struct memranges *ranges, const struct apob_base_header *apob,
+ 			  size_t capacity, uint64_t tom2)
+ {
+ 	const uint64_t start = 4ULL * GiB;
+-	const struct system_memory_map *map = find_memory_map(apob, capacity);
++	const struct system_memory_map *map = find_entry(apob, capacity, APOB_FABRIC_GROUP,
++							 APOB_SYSTEM_MEMORY_MAP);
+ 
+ 	if (!map || map->header.size < sizeof(*map) || map->count > VERMEER_MAX_HOLES ||
+ 	    map->count > (map->header.size - sizeof(*map)) / sizeof(*map->holes))
+diff --git a/src/soc/amd/vermeer/chip.c b/src/soc/amd/vermeer/chip.c
+index f062939c8d..16d53230c6 100644
+--- a/src/soc/amd/vermeer/chip.c
++++ b/src/soc/amd/vermeer/chip.c
+@@ -17,6 +17,13 @@
+ #include <types.h>
+ #include "chip.h"
+ 
++/* Arguments of SMC_MSG_USB_CONFIG: a register (SMN), a mask, a value and what it belongs to */
++#define USB_PORT_DISABLE	0x16d80128
++#define  USB2_PORTS(mask)	(mask)
++#define  USB3_PORTS(mask)	((mask) << 16)
++#define USB_CONFIG_CONTROLLER	0x01000001
++#define USB_CONFIG_DONE		0xc0000001
++
+ static const char *soc_acpi_name(const struct device *dev)
+ {
+ 	if (dev->path.type == DEVICE_PATH_DOMAIN)
+@@ -41,12 +48,18 @@ struct device_operations vermeer_root_complex_operations = {
+ 	.enable_resources	= pci_dev_enable_resources,
+ };
+ 
+-static void init_usb(void)
++static void init_usb(const struct soc_amd_vermeer_config *config)
+ {
+-	struct smu_payload config = { .msg = { 0, 0, 0, 0xc0000001 } };
++	struct smu_payload ports = { .msg = {
++		USB_PORT_DISABLE, USB3_PORTS(0xf) | USB2_PORTS(0x3f),
++		USB3_PORTS(config->usb3_ports_off) | USB2_PORTS(config->usb2_ports_off),
++		USB_CONFIG_CONTROLLER
++	} };
++	struct smu_payload done = { .msg = { 0, 0, 0, USB_CONFIG_DONE } };
+ 	struct smu_payload none = { 0 };
+ 
+-	if (send_smu_message(SMC_MSG_USB_CONFIG, &config) != CB_SUCCESS ||
++	if (send_smu_message(SMC_MSG_USB_CONFIG, &ports) != CB_SUCCESS ||
++	    send_smu_message(SMC_MSG_USB_CONFIG, &done) != CB_SUCCESS ||
+ 	    send_smu_message(SMC_MSG_USB_INIT, &none) != CB_SUCCESS)
+ 		printk(BIOS_ERR, "The SMU didn't set up the USB controller\n");
+ }
+@@ -65,7 +78,7 @@ static void soc_init(void *chip_info)
+ 
+ 	vermeer_nbio_init();
+ 	vermeer_train_pcie_links();
+-	init_usb();
++	init_usb(config);
+ 	fch_init(chip_info);
+ }
+ 
+diff --git a/src/soc/amd/vermeer/chip.h b/src/soc/amd/vermeer/chip.h
+index 5110962347..96509448e2 100644
+--- a/src/soc/amd/vermeer/chip.h
++++ b/src/soc/amd/vermeer/chip.h
+@@ -25,6 +25,10 @@ struct soc_amd_vermeer_config {
+ 	uint16_t cpu_full_scale_a;
+ 	uint16_t soc_full_scale_a;
+ 
++	/* Bit masks of the USB ports of the CPU without a connector */
++	uint8_t usb2_ports_off;
++	uint8_t usb3_ports_off;
++
+ 	/* Bit mask of the I2C buses to reset by toggling SCL, see soc/i2c.h */
+ 	uint8_t i2c_scl_reset;
+ 	struct dw_i2c_bus_config i2c[I2C_CTRLR_COUNT];
+diff --git a/src/soc/amd/vermeer/dmi.c b/src/soc/amd/vermeer/dmi.c
+new file mode 100644
+index 0000000000..c25fd59c78
+--- /dev/null
++++ b/src/soc/amd/vermeer/dmi.c
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/* The PSP trains the memory and leaves a copy of the modules' SPDs in the APOB. */
++
++#include <amdblocks/smn.h>
++#include <bootstate.h>
++#include <cbmem.h>
++#include <console/console.h>
++#include <device/dram/ddr4.h>
++#include <memory_info.h>
++#include <smbios.h>
++#include <soc/apob.h>
++#include <string.h>
++#include <types.h>
++
++#define UMC_REG(channel, offset)	(0x50000 + (channel) * 0x100000 + (offset))
++#define UMC_DRAM_CONFIG(channel)	UMC_REG(channel, 0x200)
++#define  UMC_MEMORY_CLOCK_RATIO		0x7f	/* 33.3 MHz each */
++#define UMC_CAPABILITIES_HI(channel)	UMC_REG(channel, 0xdf4)
++#define  UMC_ECC_ENABLED		BIT(30)
++
++/* The PSP also stores the serial and part number here, which breaks the checksum. */
++#define SPD_COPY_OFFSET			80
++#define SPD_COPY_SIZE			24
++
++static enum cb_err add_module(const struct apob_memory_module *module)
++{
++	const uint32_t ratio = smn_read32(UMC_DRAM_CONFIG(module->channel)) &
++			       UMC_MEMORY_CLOCK_RATIO;
++	struct dimm_attr_ddr4_st info;
++	spd_ddr4_raw_data spd;
++
++	memcpy(spd, module->spd, sizeof(spd));
++	memset(&spd[SPD_COPY_OFFSET], 0, SPD_COPY_SIZE);
++
++	if (spd_decode_ddr4(&info, spd) != SPD_STATUS_OK)
++		return CB_ERR;
++
++	return spd_add_smbios17_ddr4(module->channel, module->slot, ratio * 200 / 3, &info);
++}
++
++static void prepare_dmi(void *unused)
++{
++	const struct apob_memory_module *modules = vermeer_get_memory_modules();
++
++	for (size_t i = 0; modules && i < VERMEER_MAX_MODULES; i++) {
++		if (modules[i].present && add_module(&modules[i]) != CB_SUCCESS)
++			printk(BIOS_ERR, "Invalid SPD in channel %u, slot %u\n",
++			       modules[i].channel, modules[i].slot);
++	}
++
++	struct memory_info *info = cbmem_find(CBMEM_ID_MEMINFO);
++
++	if (info)
++		info->ecc_type = smn_read32(UMC_CAPABILITIES_HI(info->dimm[0].channel_num)) &
++				 UMC_ECC_ENABLED ? MEMORY_ARRAY_ECC_SINGLE_BIT :
++				 MEMORY_ARRAY_ECC_NONE;
++}
++
++BOOT_STATE_INIT_ENTRY(BS_WRITE_TABLES, BS_ON_ENTRY, prepare_dmi, NULL);
+diff --git a/src/soc/amd/vermeer/include/soc/apob.h b/src/soc/amd/vermeer/include/soc/apob.h
+index dc9dec5183..cb69e2dd21 100644
+--- a/src/soc/amd/vermeer/include/soc/apob.h
++++ b/src/soc/amd/vermeer/include/soc/apob.h
+@@ -6,9 +6,24 @@
+ #include <amdblocks/apob_cache.h>
+ #include <memrange.h>
+ 
++#define VERMEER_MAX_MODULES	16
++
++struct apob_memory_module {
++	uint8_t socket;
++	uint8_t channel;
++	uint8_t slot;
++	uint8_t reserved_03;
++	uint8_t present;
++	uint8_t reserved_05[15];
++	uint8_t spd[512];
++} __packed;
++
+ /* The Vermeer system memory map has room for 18 descriptors. */
+ #define VERMEER_MAX_HOLES	18
+ 
++/* Returns an array of VERMEER_MAX_MODULES entries. */
++const struct apob_memory_module *vermeer_get_memory_modules(void);
++
+ bool vermeer_get_dram_map(struct memranges *ranges, const struct apob_base_header *apob,
+ 			  size_t capacity, uint64_t tom2);
+ 

@@ -1,0 +1,35 @@
+From 452c343f09aaa29a5e1e34a38a6f918c0f8f3000 Mon Sep 17 00:00:00 2001
+From: 24bit192khz <noreply@localhost>
+Date: Thu, 24 Dec 2026 08:11:49 +0300
+Subject: [PATCH 15/21] soc/amd/common/block/pci: Fix the interrupt swizzle
+ table
+
+The hardware sends pin P of a device behind a bridge with swizzle S to
+interrupt (P - S) modulo 4 of the bridge's group. The table had the rows
+for the swizzles 1 and 3 exchanged. The OS then waits for an interrupt
+that never comes, for example for the HDA controller behind 00:08.1 when
+MSI is off.
+
+TEST=Ryzen 9 5950X, HDA controller behind a bridge with swizzle 3, MSI
+off (snd_hda_intel.enable_msi=0): the interrupt counter of Linux stays 0
+before this change and counts up after it while sound plays.
+---
+ src/soc/amd/common/block/pci/pci_routing_info.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/soc/amd/common/block/pci/pci_routing_info.c b/src/soc/amd/common/block/pci/pci_routing_info.c
+index 5d5f35524b..f4fb2eba4b 100644
+--- a/src/soc/amd/common/block/pci/pci_routing_info.c
++++ b/src/soc/amd/common/block/pci/pci_routing_info.c
+@@ -15,9 +15,9 @@ enum pcie_swizzle_pin {
+ 
+ static const uint8_t pcie_swizzle_table[][4] = {
+ 	{PIN_A, PIN_B, PIN_C, PIN_D},
+-	{PIN_B, PIN_C, PIN_D, PIN_A},
+-	{PIN_C, PIN_D, PIN_A, PIN_B},
+ 	{PIN_D, PIN_A, PIN_B, PIN_C},
++	{PIN_C, PIN_D, PIN_A, PIN_B},
++	{PIN_B, PIN_C, PIN_D, PIN_A},
+ };
+ 
+ const struct pci_routing_info *get_pci_routing_info(unsigned int devfn)
