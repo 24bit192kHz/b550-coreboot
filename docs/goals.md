@@ -21,7 +21,7 @@ come from the search index), coreboot's code review, and the web. Names are Disc
 | MSI B450 Tomahawk Max II (Knogle, active) | 5950X | shares that code. **Our board started from this tree** |
 | ASRock Rack B565D4 (Knogle, alpha) | 5600X and others | runs Proxmox. Open: chipset link at Gen3, full power management, sleep |
 | MSI B850-P, AM5 (3mdeb, July 2026) | 8000G only | Linux and Windows 11, TPM, Secure Boot, on AMD's openSIL. No Ryzen 7000 or 9000 desktop chips. Known faults: WiFi sometimes gone, power state after an outage. Ready images only with a paid PC |
-| **This board** | 5950X | 39 of 39 checks against the stock BIOS (`tools/score.py`), SSD and graphics card at Gen4, chipset at Gen3, Resizable BAR, the stock BIOS stays as the way back |
+| **This board** | 5950X | 54 of 54 checks against the stock BIOS (`tools/score.py`), ten starts in a row, SSD and graphics card at Gen4, chipset at Gen3, Resizable BAR, the stock BIOS stays as the way back |
 
 Six patches for this CPU family by Aleksandre Todadze and Fabian Druschke wait in coreboot's review since 2026-12-17 (98211 to 98216).
 3mdeb sent tool patches for it in April (92321 to 92328), not merged either.

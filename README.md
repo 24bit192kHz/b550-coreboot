@@ -2,8 +2,8 @@
 
 coreboot for the Gigabyte B550 AORUS ELITE V2 (rev 1.0/1.1) with a Ryzen 9 5950X.
 
-It is installed next to the stock BIOS, not over it. The stock BIOS stays the default.
-A command in Linux starts coreboot once; the reset button always starts the stock BIOS.
+It is installed next to the stock BIOS, not over it. A command in Linux starts coreboot once, or keeps it over
+clean restarts (`tools/keep_coreboot.sh`). The reset button always starts the stock BIOS.
 So a bad build costs a reset, not a chip.
 
 ## Overview (2026-12-24)
@@ -11,19 +11,20 @@ So a bad build costs a reset, not a chip.
 | | Stock F20c | coreboot |
 |---|---|---|
 | Reset to the Linux kernel | 8.3 s | **1.8 s** |
-| Reset to the desktop | 13.4 s | **7.0 s** |
+| Reset to the desktop | 13.0 s | **6.6 s** |
 | Drives, network, USB, sound, RAM 3200, boost, fans, sensors | work | the same |
 | PCIe speeds, 16 GB BAR of the graphics card | full | the same |
 | Restart | works | works |
 | Cold start | works | works |
-| Power off | works | worked with the first port, not tried yet with the new one |
+| Power off | works | works |
 
 **Done:** a new, small port in the style of coreboot's own AMD boards ([patches/new-port](patches/new-port), no replayed vendor tables), split into 46 patches of at most 300 lines, each [explained in plain words](docs/patches.md).
-It passes all 52 checks of `tools/score.py` against the stock BIOS. It replaces the first port (25,200 lines), which `build.sh` still builds.
+It passed all 54 checks of `tools/score.py` against the stock BIOS in ten starts in a row, two of them from power off (2026-12-24),
+and is the daily BIOS of this PC since then. It replaces the first port (25,200 lines), which `build.sh` still builds.
 
 The AMD firmware can be taken from Gigabyte's official file at build time ([docs/blobs.md](docs/blobs.md)). That image is only compared offline, it has never been started.
 
-**Next:** review of the patches by the owner, own kernel, 10 passes in a row.
+**Next:** review of the patches by the owner.
 
 **Later:** settings from Linux, tuning.
 

@@ -27,6 +27,9 @@ def rate(host, port, cmd, size=400 << 20):
         while n < size: s.sendall(buf); n += len(buf)
         s.recv(1)
     return round(size * 8 / (time.time() - t) / 1e6)
+def cable(host, port, cmd):
+    """Bytes the server's network cards have sent (T) or received (R) since its start, whoever it was for."""
+    with socket.create_connection((host, port), 5) as s: s.settimeout(5); s.sendall(cmd + bytes(8)); return int.from_bytes(s.recv(8, socket.MSG_WAITALL), 'big')
 def serve(port):
     l = socket.create_server(('', port)); buf = bytes(1 << 20)
     def one(c):
@@ -34,7 +37,8 @@ def serve(port):
             h = c.recv(9, socket.MSG_WAITALL)
             if len(h) != 9: return
             n = min(int.from_bytes(h[1:], 'big'), 4 << 30)
-            if h[:1] == b'G':
+            if h[:1] in b'TR': c.sendall(sum(int(rd(x + f"/statistics/{'tx' if h[:1] == b'T' else 'rx'}_bytes", '0')) for x in glob.glob('/sys/class/net/*') if os.path.exists(x + '/device')).to_bytes(8, 'big'))
+            elif h[:1] == b'G':
                 while n > 0: c.sendall(buf); n -= len(buf)
             else:
                 while n > 0:
@@ -61,6 +65,29 @@ def ghz(cmd):
         p = l.split(',')
         if len(p) > 3 and re.fullmatch(r'[\d.]+', p[0]): v[p[2].split(':')[0]] = float(p[0])
     c, t = v.get('cycles'), v.get('task-clock'); return round(c / t / (1e6 if t < 1e7 else 1), 2) if c and t else None
+def clock_limit(khz=None):
+    """Set the clock limit of every thread (without a number: the CPU's highest clock) and return the old ones."""
+    old = {}
+    for p in glob.glob('/sys/devices/system/cpu/cpufreq/policy*'):
+        old[p] = rd(p + '/scaling_max_freq'); open(p + '/scaling_max_freq', 'w').write((khz or {}).get(p) or rd(p + '/cpuinfo_max_freq'))
+    return old
+def settle(limit=240):
+    """Wait until the work after the login is over: less than one busy thread on average over ten seconds. Return the seconds waited."""
+    t0 = time.time()
+    while time.time() - t0 < limit:
+        a = busy(); time.sleep(10)
+        if busy() - a < 10 * os.sysconf('SC_CLK_TCK'): break
+    return round(time.time() - t0)
+def busy():
+    """Clock ticks that all threads together have worked since the start."""
+    v = [int(x) for x in rd('/proc/stat').splitlines()[0].split()[1:9]]; return sum(v) - v[3] - v[4]
+def wait_quiet(limit=120):
+    """Wait until all threads together are busy for less than half of one thread, three seconds long. Return the seconds waited.
+    Busy neighbours cost one core up to 0.3 GHz (start 161, work after the login)."""
+    t0 = time.time(); good = 0
+    while good < 3 and time.time() - t0 < limit:
+        a = busy(); time.sleep(1); good = good + 1 if busy() - a < os.sysconf('SC_CLK_TCK') / 2 else 0
+    return round(time.time() - t0)
 def hardware_errors():
     """Errors waiting in the CPU's machine check banks. Linux reads them only every five minutes, later than the score."""
     sh('modprobe msr'); out = set(); e = lambda f, a: struct.unpack('<Q', os.pread(f, 8, a))[0]
@@ -92,6 +119,7 @@ def run(out, net):
         if boot_times(): break
         time.sleep(2)
     r['boot'] = boot_times()
+    r['settled_after_s'] = settle()
     r['system'] = {'loader': 'GRUB' if r['cmdline'].startswith('BOOT_IMAGE=') else 'other', 'root': sh('findmnt -no FSTYPE /').strip(),
                    'limine': [x for x in ('/boot/limine.conf', '/boot/EFI/limine', '/usr/bin/limine') if os.path.exists(x)], 'snapshots': os.path.exists('/usr/bin/snapper')}
     # drives: serial number -> size, way in, read test
@@ -100,11 +128,11 @@ def run(out, net):
         p = os.path.realpath(b); ser = rd(b + '/device/serial') or sh(f'udevadm info -q property -n /dev/{n} | sed -n s/^ID_SERIAL_SHORT=//p').strip()
         # NVMe: the best of eight places, five rounds with pauses (the system starts its services from one of them). One place alone says more about the drive than about the BIOS: its first gigabyte read 2200 to 3300 MB/s
         # under the stock BIOS alone (2026-12-24), and the system runs from one of the drives and may be reading at the same moment.
-        size = int(rd(b + '/size')) // 2048; at = [size * i // 8 for i in range(8)] * 5 if n.startswith('nvme') else [0]
-        m = [x for j, k in enumerate(at) if (time.sleep(3) if j and j % 8 == 0 else None) is None and (x := re.search(r', ([\d.]+) (G|M|k)B/s', sh(f'dd if=/dev/{n} of=/dev/null bs=1M count={256 if len(at) > 1 else 1024} skip={k} iflag=direct 2>&1', 60)))]
-        speed = max((float(x[1]) * {'G': 1000, 'M': 1, 'k': .001}[x[2]] for x in m), default=0)
+        size = int(rd(b + '/size')) // 2048; at = [size * i // 8 for i in range(8)] * 5 if n.startswith('nvme') else [0] * 3 if '/ata' in p else [0]     # SATA: the best of three, for the same reason
+        m = [x for j, k in enumerate(at) if (time.sleep(3) if j and j % 8 == 0 else None) is None and (x := re.search(r', ([\d.]+) (G|M|k)B/s', sh(f'dd if=/dev/{n} of=/dev/null bs=1M count={256 if n.startswith('nvme') else 1024} skip={k} iflag=direct 2>&1', 60)))]
+        runs = [round(float(x[1]) * {'G': 1000, 'M': 1, 'k': .001}[x[2]]) for x in m]
         D[hashlib.sha256(ser.encode()).hexdigest()[:12]] = {'name': n, 'model': rd(b + '/device/model'), 'sectors': int(rd(b + '/size')), 'path': '/'.join(x for x in p.split('/') if re.fullmatch(r'0000:.*|ata\d+|\d-[\d.]+', x)),
-            'read_MB_s': round(speed)}
+            'read_MB_s': max(runs, default=0), 'runs': runs}
     for b in sorted(glob.glob('/sys/block/*')):
         if '/pci0000' in os.path.realpath(b): disk(os.path.basename(b), b)
     # PCI devices and links
@@ -119,9 +147,15 @@ def run(out, net):
         N.update(speed=rd(f'/sys/class/net/{n}/speed'), address=re.findall(r'inet (\S+)', sh(f'ip -4 a show {n}')))
         if net:
             h, p = net.split(':')
-            for k, c in (('receive_Mb_s', b'G'), ('send_Mb_s', b'P')):
-                try: N[k] = rate(h, int(p), c)
-                except OSError as e: N[k] = 0; N['error'] = str(e)
+            for k, c, q in (('receive_Mb_s', b'G', b'T'), ('send_Mb_s', b'P', b'R')):
+                # the best of up to five, because the server has other users; 941 Mb/s is all that gigabit Ethernet can carry
+                for m in range(5):
+                    try: a, t0 = cable(h, int(p), q), time.time(); v = rate(h, int(p), c); l = round((cable(h, int(p), q) - a) * 8 / (time.time() - t0) / 1e6)
+                    except OSError as e: v = l = 0; N['error'] = str(e)
+                    N.setdefault('runs_' + k, []).append([v, l])
+                    if v > 930: break
+                    time.sleep(8)
+                N[k], N['server_cable_' + k] = max(N['runs_' + k])
         N['wol'] = (re.search(r'^\s*Wake-on: (\w+)', sh(f'ethtool {n}'), re.M) or [0, '?'])[1]
         N['errors'] = sum(int(rd(f'/sys/class/net/{n}/statistics/{k}', '0')) for k in ('rx_errors', 'tx_errors', 'tx_carrier_errors'))
     # graphics
@@ -137,23 +171,36 @@ def run(out, net):
         S[i] = {'codec': ' '.join(re.findall(r'Codec: (.*)', ''.join(rd(x) for x in glob.glob(c + '/codec#*')))), 'pins': hashlib.sha256(pins.encode()).hexdigest()[:12], 'play': 'busy' if 'busy' in o else o[-80:] or 'ok'}
     # CPU, RAM
     r['threads'] = int(rd('/proc/cpuinfo').count('processor\t')); r['cpufreq'] = rd('/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver')
-    best = 0
-    for c in range(0, 16, 2): best = max(best, ghz(f'taskset -c {c} openssl speed -seconds 1 -bytes 16384 sha256') or 0)
-    r['boost_one_GHz'] = best; r['boost_all_GHz'] = ghz('openssl speed -seconds 6 -bytes 16384 -multi 32 sha256')
+    r['boost_rounds'] = []
+    old = clock_limit()         # a limit for quiet work must not count against the BIOS
+    while len(r['boost_rounds']) < 3 and max(r['boost_rounds'], default=0) < 4.9:   # another program that wakes up in these eight seconds costs up to 0.3 GHz
+        wait_quiet(); r['boost_rounds'].append(max(ghz(f'taskset -c {c} openssl speed -seconds 1 -bytes 16384 sha256') or 0 for c in range(0, 16, 2)))
+    r['boost_one_GHz'] = max(r['boost_rounds']); wait_quiet(); r['boost_all_GHz'] = ghz('openssl speed -seconds 6 -bytes 16384 -multi 32 sha256')
     r['temp_load'] = max((int(rd(x, '0')) / 1000 for h in glob.glob('/sys/class/hwmon/hwmon*') if rd(h + '/name') == 'k10temp' for x in glob.glob(h + '/temp*_input')), default=None)
+    clock_limit(old)
     m = sh('dmidecode -t 17'); r['ram'] = sorted(re.findall(r'Configured Memory Speed: (.*)', m)); r['ram_GB'] = round(int(re.search(r'MemTotal:\s+(\d+)', rd('/proc/meminfo'))[1]) / 1048576, 1)
     with tempfile.TemporaryDirectory(dir='/dev/shm') as t:
-        open(t + '/m.c', 'w').write(MEM); sh(f'gcc -O2 -o {t}/m {t}/m.c -lpthread'); v = sh(f'{t}/m').strip(); r['ram_GB_s'] = float(v) if re.fullmatch(r'[\d.]+', v) else 0
+        open(t + '/m.c', 'w').write(MEM); sh(f'gcc -O2 -o {t}/m {t}/m.c -lpthread'); wait_quiet()
+        # the best of eight: single runs in one and the same start gave 76.5 to 88.2 GB/s (2026-12-24)
+        v = [float(x) for x in (sh(f'{t}/m').strip() for _ in range(8)) if re.fullmatch(r'[\d.]+', x)]; r['ram_GB_s'], r['ram_runs'] = max(v, default=0), v
+    # SATA drives a second time: cheap ones are slow for some seconds now and then (starts 163 and 174: 337 and 266 instead of 400 MB/s)
+    for d in D.values():
+        if '/ata' in d['path']:
+            x = [re.search(r', ([\d.]+) MB/s', sh(f"dd if=/dev/{d['name']} of=/dev/null bs=1M count=1024 iflag=direct 2>&1", 60)) for _ in range(3)]
+            d['runs'] += [round(float(m[1])) for m in x if m]; d['read_MB_s'] = max(d['runs'], default=0)
     # sensors
     H = r['sensors'] = {}
     for h in sorted(glob.glob('/sys/class/hwmon/hwmon*')):
         k = re.sub(r'_\d+$|_0_500:00', '', rd(h + '/name')); H.setdefault(k, {}); H[k] |= {f'{os.path.basename(x)}': int(rd(x, '0') or 0) for x in glob.glob(h + '/fan*_input') + glob.glob(h + '/temp*_input')}
     s = next((h for h in glob.glob('/sys/class/hwmon/hwmon*') if rd(h + '/name').startswith('it8688')), '')
     r['pump_rpm'] = int(rd(s + '/fan5_input', '0') or 0); r['fan_control'] = {os.path.basename(x): rd(x) for x in sorted(glob.glob(s + '/pwm[1-5]_enable'))} if s else {}
-    # kernel errors: numbers, addresses and times taken out
+    # kernel errors: numbers, addresses and times taken out. Facility 0 is the kernel itself; Android's init in Waydroid writes into the same log with facility 1
     norm = lambda s: re.sub(r'\b(0x)?[0-9a-f]*\d[0-9a-f]*\b', '#', re.sub(r'^\[[^\]]*\] ', '', s))
-    r['errors'] = sorted({norm(l) for l in sh('journalctl -k -b -p err -o cat --no-pager').splitlines() if l.strip() and '/vendor/' not in l and 'cgroup' not in l}); r['warnings'] = sorted({norm(l) for l in sh('journalctl -k -b -p warning..warning -o cat --no-pager').splitlines() if l.strip()})
-    r['hardware_errors'] = hardware_errors()
+    r['errors'] = sorted({norm(l) for l in sh('journalctl -k -b -p err -o cat --no-pager SYSLOG_FACILITY=0').splitlines() if l.strip()}); r['warnings'] = sorted({norm(l) for l in sh('journalctl -k -b -p warning..warning -o cat --no-pager SYSLOG_FACILITY=0').splitlines() if l.strip()})
+    # desktop: it crashed in start 175 and nothing else in this list noticed. Programs inside Waydroid have their own paths
+    c = json.loads(sh('coredumpctl list --json=short --no-pager -q _BOOT_ID=' + rd('/proc/sys/kernel/random/boot_id').replace('-', '')) or '[]')
+    r['desktop'] = {'runs': bool(sh('pgrep -x Hyprland').strip()), 'crashed': sorted({x['exe'] for x in c if str(x.get('exe')).startswith(('/usr/', '/opt/', '/home/'))})}
+    r['hardware_errors'] = hardware_errors(); r['android_restarts'] = len(re.findall(r"Service 'zygote' .*received signal", sh('journalctl -k -b -o cat --no-pager SYSLOG_FACILITY=1')))
     r['failed_units'] = sorted(l.split()[0] for l in sh('systemctl --failed --plain --no-legend').splitlines() if l.strip()); r['mem_sleep'] = rd('/sys/power/mem_sleep')
     json.dump(r, open(out, 'w'), indent=1); print('saved', out)
 def compare(b, n, fast, notes):
@@ -163,7 +210,10 @@ def compare(b, n, fast, notes):
     for k, d in b['drives'].items():
         x = n['drives'].get(k); t(f"drive {d['model']}", bool(x) and x['sectors'] == d['sectors'] and x['read_MB_s'] > 0 and (not fast or x['read_MB_s'] > .8 * d['read_MB_s']), f"{x['read_MB_s']} MB/s" if x else 'missing', f"{d['read_MB_s']} MB/s")
     a, c = b['network'], n['network']; t('network link', c.get('speed') == a['speed'] and c.get('name') == a['name'] and bool(c.get('address')), f"{c.get('name')} {c.get('speed')} Mb/s {c.get('address')}", f"{a['name']} {a['speed']} Mb/s")
-    for k in ('receive_Mb_s', 'send_Mb_s'): t('network ' + k.split('_')[0], c.get(k, 0) >= .9 * a.get(k, 0) > 0, f'{c.get(k, 0)} Mb/s', f'{a.get(k, 0)} Mb/s')
+    # The server has other users. If its cable was full (984 Mb/s is all that gigabit Ethernet carries), the PC took what was left. A receiver slowed down on purpose left the cable at 947 and 537.
+    for k in ('receive_Mb_s', 'send_Mb_s'):
+        v, w, l = c.get(k, 0), a.get(k, 0), c.get('server_cable_' + k, 0); full = l >= 955 and v >= .7 * w
+        t('network ' + k.split('_')[0], w > 0 and (v >= .9 * w or full), f'{v} Mb/s' + (f", the server's cable was full ({l} Mb/s)" if full and v < .9 * w else ''), f'{w} Mb/s')
     t('PCI devices with their drivers', all(n['pci'].get(k, {}).get('id') == v['id'] and n['pci'][k]['driver'] == v['driver'] for k, v in b['pci'].items() if v['driver']),
       'all there' if all(k in n['pci'] for k in b['pci']) else 'missing or other driver: ' + ', '.join(k for k, v in b['pci'].items() if v['driver'] and (n['pci'].get(k, {}).get('id'), n['pci'].get(k, {}).get('driver')) != (v['id'], v['driver'])), 'complete')
     for k, v in b['usb_controllers'].items(): t(f'USB controller {k}', n['usb_controllers'].get(k) == v, n['usb_controllers'].get(k, 'missing'), v)
@@ -178,6 +228,10 @@ def compare(b, n, fast, notes):
     for s, v in b['sensors'].items():
         if s in NOT_COMPARED: print(f'      sensor {s}: not compared, {NOT_COMPARED[s]}'); continue
         f = {k: x for k, x in v.items() if k.startswith('fan') and x > 0}; m = n['sensors'].get(s); ok = m is not None and all(.5 * x < m.get(k, 0) < 2 * x for k, x in f.items()); t(f'sensor {s}' + (' and fans' if f else ''), ok, 'missing' if m is None else {k: m.get(k) for k in f} or 'there', f or 'there')
+    if 'desktop' in n:
+        d = n['desktop']; ok = d['runs'] and not any('ypr' in x for x in d['crashed']); t('desktop', ok, 'Hyprland runs' if ok else d, 'Hyprland runs')
+        if ok and d['crashed']: print(f"INFO  programs that crashed: {', '.join(d['crashed'])}")
+    if n.get('android_restarts'): print(f"INFO  Android in Waydroid restarted by itself {n['android_restarts']} times")
     new = [e for e in n['errors'] if e not in b['errors']]; t('new kernel errors', not new, new or 'none', 'none')
     if 'hardware_errors' in n: t('hardware errors in the CPU', not n['hardware_errors'], n['hardware_errors'] or 'none', 'none')
     fu = [u for u in n['failed_units'] if u not in b['failed_units']]; t('failed services', not fu, fu or 'none', 'none')
