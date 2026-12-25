@@ -59,7 +59,9 @@ sudo cmp read1.rom read2.rom && sudo install -o "$USER" -m 600 read1.rom dumps/f
 ```
 
 The RAM settings (XMP) are part of this backup. AMD's firmware applies them before coreboot runs. To change them later, change them in
-the vendor's setup. The installer keeps the settings area of the chip as it is.
+the vendor's setup. The installer keeps the settings area of the chip as it is. Neither coreboot nor Linux can change the timings: after the
+RAM training the memory controller ignores writes to its timing registers (tested on this board with the unused field tRFC4, register 0x50260).
+Both BIOSes read the same settings, so timings that do not train stop both.
 
 **Copy `dumps/factory-F20c-live.rom` to another computer now.** It is the only file that brings your board back exactly as it was.
 
